@@ -130,7 +130,7 @@ DataPilot/
 
 ### 1. Clone the repository
 ```bash
-git clone https://github.com/<your-username>/DataPilot.git
+git clone https://github.com/rishieeee/DataPilot.git
 cd DataPilot
 ```
 
