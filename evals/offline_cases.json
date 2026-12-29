@@ -1,0 +1,29 @@
+{
+  "cases": [
+    { "id": "off01", "question": "please give me even columns", "expect_kind": "column_subset", "expect_sql_contains": ["name", "category", "stock", "availability"] },
+    { "id": "off02", "question": "show odd columns", "expect_kind": "column_subset", "expect_sql_contains": ["index", "brand", "price", "color"] },
+    { "id": "off03", "question": "show even rows", "expect_kind": "row_subset", "expect_sql_contains": ["ROW_NUMBER", "% 2 = 0"] },
+    { "id": "off04", "question": "give me odd rows", "expect_kind": "row_subset", "expect_sql_contains": ["ROW_NUMBER", "% 2 = 1"] },
+    { "id": "off05", "question": "list columns", "expect_kind": "schema_info" },
+    { "id": "off06", "question": "check missing values", "expect_kind": "data_quality", "expect_sql_contains": ["CASE WHEN"] },
+    { "id": "off07", "question": "find duplicate brands", "expect_kind": "duplicates", "expect_sql_contains": ["HAVING COUNT(*) > 1"] },
+    { "id": "off08", "question": "unique categories", "expect_kind": "distinct", "expect_sql_contains": ["DISTINCT"] },
+    { "id": "off09", "question": "percentage share by category", "expect_kind": "percentage", "expect_sql_contains": ["100.0 * COUNT(*)"] },
+    { "id": "off10", "question": "count and average price by brand", "expect_kind": "aggregate", "expect_sql_contains": ["COUNT(*)", "AVG("] },
+    { "id": "off11", "question": "average price by cetegory", "expect_kind": "aggregate", "expect_sql_contains": ["AVG(", "category"] },
+    { "id": "off12", "question": "total cost by manufacturer", "expect_kind": "aggregate", "expect_sql_contains": ["SUM(", "price", "brand"] },
+    { "id": "off13", "question": "categories with more than 2 products", "expect_kind": "aggregate", "expect_sql_contains": ["HAVING COUNT(*) > 2"] },
+    { "id": "off14", "question": "top 5 most expensive products", "expect_kind": "ranked_rows", "expect_sql_contains": ["ORDER BY", "DESC", "LIMIT 5"] },
+    { "id": "off15", "question": "cheapest 3 items", "expect_kind": "ranked_rows", "expect_sql_contains": ["ORDER BY", "ASC", "LIMIT 3"] },
+    { "id": "off16", "question": "give me name, price where price > 100", "expect_kind": "filtered_select", "expect_sql_contains": ["name", "price", "> 100"] },
+    { "id": "off17", "question": "red footwear under 150", "expect_kind": "filtered_select", "expect_sql_contains": ["red", "footwear", "< 150"] },
+    { "id": "off18", "question": "items excluding red", "expect_kind": "filtered_select", "expect_sql_contains": ["!= 'red'"] },
+    { "id": "off19", "question": "price between 30 and 150", "expect_kind": "filtered_select", "expect_sql_contains": ["BETWEEN 30 AND 150"] },
+    { "id": "off20", "question": "count of orders by month", "expect_kind": "aggregate", "expect_sql_contains": ["strftime('%Y-%m'"] },
+    { "id": "off21", "question": "total price from orders and customers", "expect_kind": "aggregate", "expect_sql_contains": ["INNER JOIN"] },
+    { "id": "off22", "question": "which item costs the most?", "expect_kind": "ranked_rows", "expect_sql_contains": ["DESC"] },
+    { "id": "off23", "question": "let me peek at the rows", "expect_kind": "preview", "expect_sql_contains": ["SELECT *"] },
+    { "id": "off24", "question": "why did competitors beat us last spring?", "expect_kind": "unsupported" },
+    { "id": "off25", "question": "write a poem about database indexes", "expect_kind": "unsupported" }
+  ]
+}

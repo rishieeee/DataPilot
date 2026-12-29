@@ -1,0 +1,44 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.DS_Store
+.deepeval*
+*.egg-info/
+.pytest_cache/
+service-account*.json
+application_default_credentials.json
+
+# deploy env dump contains the private key
+DEPLOY_ENV.local.txt
+
+# internal process doc, not part of the public repo
+CLAUDE.md
+
+# regenerable introspection cache
+schema_cache.json
+
+# Layer 4 session/cache store -- local runtime state, not source
+data/session_store.db
+data/session_store.db-wal
+data/session_store.db-shm
+
+# Layer 5 vector index -- regenerable via `python -m tools.ingest_notes`,
+# requires a live embedding API call so it isn't offline-reproducible the
+# way data/synthetic_notes.jsonl (committed) is. Not source.
+data/lancedb/
+
+# personal study notes, not part of the public repo
+LEARNING.md
+
+# React frontend dependencies (dist can be built via `cd frontend && npm run build`)
+frontend/node_modules/
+
+# User-uploaded local datasets and saved DB/MCP connection configs
+data/user_datasets/
+data/db_connections.json
+data/mcp_connections.json
+secrets/
+data/local_models/
+frontend/dist/
+data/*.json.lock

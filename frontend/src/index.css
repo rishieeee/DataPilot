@@ -1,0 +1,54 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-paper: #F6F4EF;
+  --bg-parchment: #EDEAE2;
+  --bg-sheet: #FFFFFF;
+  --ink-primary: #141619;
+  --ink-secondary: #525866;
+  --rule-hairline: #D8D3C8;
+  --code-well: #181A1F;
+}
+
+@layer base {
+  body {
+    font-family: "IBM Plex Sans", system-ui, sans-serif;
+    background-color: var(--bg-paper);
+    color: var(--ink-primary);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle architectural grid background for diagram canvases only */
+.drafting-grid {
+  background-color: #FAF8F4;
+  background-image:
+    linear-gradient(to right, rgba(216, 211, 200, 0.45) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(216, 211, 200, 0.45) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Crisp custom scrollbars for code wells and data tables */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #C9C2B4;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #9E9687;
+}
+
+.code-well-scroll::-webkit-scrollbar-thumb {
+  background: #363B47;
+}

@@ -1,0 +1,171 @@
+"""FastAPI surface: POST /ask, GET /health.
+
+The agent graph (src/graph.py, owner: Ajinkya) is imported lazily so this
+API boots and reports honest health even before the graph exists.
+"""
+
+from __future__ import annotations
+
+import importlib
+import logging
+import time
+from functools import lru_cache
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from src.llm_fallback import AllProvidersExhaustedError, ProviderBudgetMiddleware, get_last_used_model
+from fastapi.staticfiles import StaticFiles
+
+from src.access import WorkspaceAccess, effective_principal
+from src.api_frontend import router as frontend_router
+from src.config import get_settings
+from src.models import AskRequest, AskResponse, HealthResponse, build_audit_envelope, terminal_report
+
+log = logging.getLogger(__name__)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    from src.tracing import init_tracing
+    init_tracing()
+    yield
+
+
+app = FastAPI(
+    lifespan=lifespan,
+    title="Data Analyst Agent",
+    description="Natural-language questions -> guardrailed, cost-bounded BigQuery SQL.",
+    version="0.1.0",
+)
+
+app.add_middleware(ProviderBudgetMiddleware)
+app.add_middleware(WorkspaceAccess)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.include_router(frontend_router)
+
+
+@app.exception_handler(AllProvidersExhaustedError)
+async def provider_unavailable(request: Request, exc: AllProvidersExhaustedError):
+    return JSONResponse({"detail": "Configured providers are currently unavailable."}, status_code=503)
+
+
+@lru_cache(maxsize=2)
+def _build_graph(use_gateway: bool):
+    module = "src.graph_semantic" if use_gateway else "src.graph"
+    return importlib.import_module(module).build_graph()
+
+
+def _load_graph(use_gateway: bool = False):
+    """Import and build the compiled agent graph, or None if not usable.
+
+    Returns None for both "module absent" and "module is still a stub"
+    (NotImplementedError). Health must never raise -- a 500 on /health
+    during a deploy tells you nothing about what is actually wrong.
+
+    MEMOIZED. This used to rebuild on every single request, and build_graph()
+    introspects BigQuery (~10 API calls, ~30s), so every question re-read the
+    whole schema first. graph.py's docstring claimed the build happened once;
+    nothing enforced that, and it did not. Keyed on the flag so both paths can
+    be cached independently when the eval harness runs them back to back.
+
+    `use_gateway` is a parameter rather than a setting read inside this
+    function on purpose: get_settings() is lru_cached, so reading it in here
+    would latch the first value forever and make the flag look broken.
+    """
+    try:
+        return _build_graph(use_gateway)
+    except Exception:
+        log.exception("Graph initialization failed. A later request may retry.")
+        return None
+
+
+@app.get("/health", response_model=HealthResponse)
+def health() -> HealthResponse:
+    """Report component readiness. Never raises — a 200 with degraded
+    fields is more useful for debugging a deploy than a 500."""
+    settings = get_settings()
+
+    bq = "unconfigured"
+    if settings.google_cloud_project:
+        try:
+            from src.bq_client import get_client
+
+            get_client()
+            bq = "ok"
+        except Exception as exc:  # noqa: BLE001 - health must not raise
+            bq = f"error: {type(exc).__name__}"
+
+    from src.llm_fallback import has_any_llm_key
+
+    llm = "ok" if has_any_llm_key(settings) else "unconfigured"
+    gateway = bool(settings.use_semantic_gateway)
+    agent = "ok" if _load_graph(gateway) is not None else "not_implemented"
+
+    status = "ok" if bq == "ok" and llm == "ok" and agent == "ok" else "degraded"
+    return HealthResponse(
+        status=status, bigquery=bq, llm=llm, agent=agent,
+        path="semantic_gateway" if gateway else "legacy",
+    )
+
+
+@app.post("/ask", response_model=AskResponse)
+def ask(req: AskRequest, request: Request) -> AskResponse:
+    started_at = time.time()
+    principal = effective_principal(request, req.on_behalf_of)
+    graph = _load_graph(principal is not None or bool(get_settings().use_semantic_gateway))
+    if graph is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Agent graph not available (see /health for which component).",
+        )
+
+    initial_state = {"question": req.question}
+    if principal is not None:
+        initial_state["principal"] = principal.model_dump()
+    state = graph.invoke(initial_state)
+    return AskResponse(
+        question=req.question,
+        sql=state.get("sql"),
+        rows=state.get("rows"),
+        row_count=len(state["rows"]) if state.get("rows") is not None else None,
+        explanation=state.get("explanation"),
+        guardrails=terminal_report(state),
+        halt_reason=state.get("halt_reason") or state.get("bq_error"),
+        audit=build_audit_envelope({**state, "model_version": get_last_used_model()}, started_at=started_at),
+        retries_used=state.get("retries_used", 0),
+    )
+
+
+_FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
+if _FRONTEND_DIST.is_dir():
+    _assets_dir = _FRONTEND_DIST / "assets"
+    if _assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(_assets_dir)), name="frontend-assets")
+
+    @app.get("/", include_in_schema=False)
+    def serve_frontend_root():
+        return FileResponse(str(_FRONTEND_DIST / "index.html"))
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_frontend_spa(full_path: str):
+        if full_path.startswith("api/") or full_path in ("api", "health", "ask", "docs", "redoc", "openapi.json"):
+            raise HTTPException(status_code=404, detail="Not found")
+        candidate = (_FRONTEND_DIST / full_path).resolve()
+        if not candidate.is_relative_to(_FRONTEND_DIST.resolve()):
+            raise HTTPException(status_code=404, detail="Not found")
+        if full_path and candidate.is_file():
+            return FileResponse(str(candidate))
+        return FileResponse(str(_FRONTEND_DIST / "index.html"))

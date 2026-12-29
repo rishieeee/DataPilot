@@ -1,0 +1,253 @@
+"""Query planning, execution and summaries for schema-backed sources."""
+from __future__ import annotations
+
+import logging
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from src.cache.session_store import SessionStore
+from src.config import get_settings
+from src.llm_fallback import AllProvidersExhaustedError, get_last_used_model, has_any_llm_key
+from src.models import AuditEnvelope, GuardrailReport, build_audit_envelope
+from src.offline_analyst import explain_rows_offline, parse_question_to_sql, sample_categorical_values
+from src.schema import SchemaContext
+
+log = logging.getLogger(__name__)
+
+
+class PipelineStage(BaseModel):
+    id: str
+    label: str
+    status: Literal["passed", "hit", "miss", "blocked", "denied", "fallback", "skipped", "error"]
+    detail: str | None = None
+
+
+class WorkbenchAskResponse(BaseModel):
+    question: str
+    mode: str
+    route_taken: str
+    sql: str | None = None
+    rows: list[dict[str, Any]] | None = None
+    row_count: int | None = None
+    explanation: str | None = None
+    guardrails: GuardrailReport
+    retries_used: int = 0
+    audit: AuditEnvelope
+    intent: dict[str, Any] | None = None
+    notes: list[dict[str, Any]] = Field(default_factory=list)
+    cache_key: str | None = None
+    halt_reason: str | None = None
+    error_stage: str | None = None
+    error_detail: str | None = None
+    stages: list[PipelineStage] = Field(default_factory=list)
+    offline_confidence: float | None = None
+    offline_warning: str | None = None
+    ignored_tokens: list[str] = Field(default_factory=list)
+    semantic_backend: str | None = None
+
+
+def ask_sql_source(
+    *,
+    question: str,
+    schema: SchemaContext,
+    dialect: str,
+    route_label: str,
+    source_name: str,
+    ai_mode: str,
+    check_fn,
+    exec_fn,
+    started_at: float,
+    session_id: str | None,
+) -> WorkbenchAskResponse:
+    """Shared Q&A runner for uploaded files, connected SQL DBs, and offline BigQuery."""
+    settings = get_settings()
+    use_llm = ai_mode != "offline" and has_any_llm_key(settings)
+    if ai_mode == "llm" and not use_llm:
+        raise AllProvidersExhaustedError("No LLM provider configured.")
+    used_offline = not use_llm
+    fallback_note: str | None = None
+
+    sql = ""
+    rows: list[dict[str, Any]] | None = None
+    explanation: str | None = None
+    retries_used = 0
+    report = GuardrailReport(passed=False, violations=["Not evaluated"])
+
+    if use_llm:
+        try:
+            from src.graph import _build_llm, _strip_sql_fences
+
+            llm = _build_llm(settings)
+            schema_txt = "\n".join(
+                f"{t.name}: " + ", ".join(f"{c.name} ({c.type})" for c in t.columns)
+                for t in schema.tables[:40]
+            )
+            if dialect == "mongodb":
+                sys_prompt = (
+                    "Translate this plain-English analytics question into a read-only MongoDB query JSON object.\n"
+                    'Rules:\n- Output ONLY JSON of the form {"collection": "<name>", "pipeline": [...]}.\n'
+                    f"- Never use $out or $merge. Always include {{'$limit': {settings.max_rows}}} or smaller.\n"
+                    "- Use only collections and fields listed below.\n\n"
+                    f"Collections:\n{schema_txt}"
+                )
+            else:
+                limit_rule = (
+                    f"Use TOP {settings.max_rows} (TSQL syntax)."
+                    if dialect == "tsql"
+                    else (
+                        f"Use FETCH FIRST {settings.max_rows} ROWS ONLY."
+                        if dialect == "oracle"
+                        else f"Always include LIMIT <= {settings.max_rows}."
+                    )
+                )
+                sys_prompt = (
+                    f"Translate this plain-English analytics question into a single {dialect} SELECT statement.\n"
+                    f"Rules:\n- Output ONLY SQL, no markdown fences.\n- Use only tables/columns below.\n- {limit_rule}\n\n"
+                    f"Schema:\n{schema_txt}"
+                )
+            feedback: str | None = None
+            for attempt in range(settings.max_retries + 1):
+                msgs = [("system", sys_prompt), ("human", question)]
+                if feedback:
+                    msgs.append(("human", f"Previous SQL rejected:\n{feedback}\nFix it."))
+                sql = _strip_sql_fences(llm.invoke(msgs).text)
+                report = check_fn(sql)
+                if not report.passed:
+                    feedback = "\n".join(report.violations)
+                    if attempt < settings.max_retries:
+                        retries_used += 1
+                        continue
+                    break
+                try:
+                    rows = exec_fn(sql)
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    feedback = "Database execution failed. Check the query against the schema."
+                    report = report.model_copy(update={"passed": False, "violations": [feedback]})
+                    if attempt < settings.max_retries:
+                        retries_used += 1
+                        continue
+                    break
+            if report.passed and rows is not None:
+                try:
+                    explanation = llm.invoke([
+                        ("system", "Answer in 1-3 plain-English sentences using only the given rows."),
+                        ("human", f"Question: {question}\nRows: {str(rows[:40])[:12000]}"),
+                    ]).text.strip()
+                except Exception:
+                    explanation = f"Returned {len(rows)} rows. AI summary unavailable."
+                    fallback_note = "Query completed. AI summary unavailable."
+        except Exception as exc:  # noqa: BLE001
+            if ai_mode == "llm":
+                raise AllProvidersExhaustedError("LLM unavailable.") from exc
+            used_offline = True
+            fallback_note = f"Offline fallback used ({type(exc).__name__})"
+
+    offline_confidence: float | None = None
+    offline_warning: str | None = None
+    ignored_tokens: list[str] = []
+    semantic_backend: str | None = None
+
+    if used_offline:
+        sampled_vals: dict[str, list[str]] = {}
+        if dialect.lower() in ("sqlite", "duckdb") and schema.tables:
+            # Fast local value sampling enables value-aware filters (e.g. "red shoes under 100")
+            try:
+                sampled_vals = sample_categorical_values(schema.tables[0], exec_fn, dialect=dialect)
+            except Exception:  # noqa: BLE001
+                sampled_vals = {}
+
+        parsed = parse_question_to_sql(
+            question,
+            schema,
+            dialect=dialect,
+            max_rows=settings.max_rows,
+            sample_values=sampled_vals,
+        )
+        offline_confidence = parsed.get("confidence")
+        offline_warning = parsed.get("warning")
+        ignored_tokens = parsed.get("ignored_tokens") or []
+        semantic_backend = parsed.get("semantic_backend")
+        kind = parsed.get("kind")
+        if kind == "schema_info":
+            sql = None
+            rows = parsed.get("rows")
+            explanation = parsed.get("explanation")
+            report = GuardrailReport(passed=True, checks_run=["metadata_only"])
+        elif kind == "unsupported":
+            sql = None
+            rows = None
+            explanation = parsed.get("explanation")
+            report = GuardrailReport(passed=True, checks_run=["offline_intent_check"])
+        else:
+            sql = parsed["sql"]
+            report = check_fn(sql)
+            if report.passed:
+                try:
+                    rows = exec_fn(sql)
+                    explanation = explain_rows_offline(question, rows, sql, note=parsed.get("note"))
+                except Exception as exc:  # noqa: BLE001
+                    report = report.model_copy(update={"passed": False, "violations": [str(exc)]})
+
+    envelope = build_audit_envelope(
+        {
+            "route_taken": f"{route_label}_{'offline' if used_offline else 'llm'}",
+            "explanation": explanation,
+            "sql": sql,
+            "model_version": "offline-rule-engine" if used_offline else get_last_used_model(settings.llm_model),
+        },
+        started_at=started_at,
+    )
+    if session_id:
+        try:
+            store = SessionStore()
+            try:
+                store.append_turn(session_id, question, route_taken=route_label)
+            finally:
+                store.close()
+        except Exception:
+            log.warning("Failed to record analysis turn.")
+
+    stages = [
+        PipelineStage(id="schema", label="Schema", status="passed", detail=f"{len(schema.tables)} table(s)"),
+        PipelineStage(
+            id="sqlgen",
+            label="Offline NL->SQL" if used_offline else f"LLM ({dialect})",
+            status="fallback" if fallback_note else "passed",
+            detail=fallback_note or source_name,
+        ),
+        PipelineStage(
+            id="guard",
+            label="AST Guardrails",
+            status="passed" if report.passed else "blocked",
+            detail=f"{len(report.checks_run)} checks" if report.passed else "; ".join(report.violations),
+        ),
+        PipelineStage(
+            id="execute",
+            label=dialect.upper(),
+            status="passed" if rows is not None else "skipped",
+            detail=f"{len(rows)} rows" if rows is not None else None,
+        ),
+        PipelineStage(id="explain", label="Summary", status="passed" if explanation else "skipped"),
+    ]
+    return WorkbenchAskResponse(
+        question=question,
+        mode="offline" if used_offline else route_label,
+        route_taken=f"{route_label} ({'offline' if used_offline else 'llm'})",
+        sql=sql,
+        rows=rows,
+        row_count=len(rows) if rows is not None else None,
+        explanation=explanation,
+        guardrails=report,
+        retries_used=retries_used,
+        audit=envelope,
+        halt_reason="; ".join(report.violations) if not report.passed else None,
+        error_stage="guard" if not report.passed else None,
+        error_detail="; ".join(report.violations) if not report.passed else None,
+        stages=stages,
+        offline_confidence=offline_confidence,
+        offline_warning=offline_warning,
+        ignored_tokens=ignored_tokens,
+        semantic_backend=semantic_backend,
+    )
