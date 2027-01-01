@@ -1,16 +1,9 @@
-let ownerKey = "";
-
-export function setOwnerKey(key) {
-  ownerKey = key.trim();
-}
-
 async function request(url, options = {}) {
   const res = await fetch(url, {
     ...options,
-    headers: {
-      ...(options.body && !(options.body instanceof FormData) ? { "Content-Type": "application/json" } : {}),
-      ...(ownerKey ? { Authorization: "Bearer " + ownerKey } : {}),
-    },
+    headers: options.body && !(options.body instanceof FormData)
+      ? { "Content-Type": "application/json" }
+      : {},
   });
   const text = await res.text();
   let data = null;
@@ -20,7 +13,6 @@ async function request(url, options = {}) {
     data = { detail: text };
   }
   if (!res.ok) {
-    if (res.status === 401) window.dispatchEvent(new Event("datapilot-locked"));
     const msg = data?.detail || `HTTP ${res.status}`;
     throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
   }

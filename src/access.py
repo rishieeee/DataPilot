@@ -12,7 +12,7 @@ from src.models import OnBehalfOf
 
 
 def effective_principal(request: Request, requested: OnBehalfOf | None) -> OnBehalfOf | None:
-    if request.state.principal == "owner":
+    if getattr(request.state, "principal", "owner") == "owner":
         return requested
     if requested is not None:
         raise HTTPException(403, "The analyst identity is assigned by the server.")

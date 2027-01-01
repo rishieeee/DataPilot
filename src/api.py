@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from src.llm_fallback import AllProvidersExhaustedError, ProviderBudgetMiddleware, get_last_used_model
 from fastapi.staticfiles import StaticFiles
 
-from src.access import WorkspaceAccess, effective_principal
+from src.access import effective_principal
 from src.api_frontend import router as frontend_router
 from src.config import get_settings
 from src.models import AskRequest, AskResponse, HealthResponse, build_audit_envelope, terminal_report
@@ -41,7 +41,6 @@ app = FastAPI(
 )
 
 app.add_middleware(ProviderBudgetMiddleware)
-app.add_middleware(WorkspaceAccess)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[

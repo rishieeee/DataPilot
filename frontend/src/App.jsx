@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Toaster } from "sonner";
-import { api, setOwnerKey } from "./api/client.js";
+import { api } from "./api/client.js";
 import LayoutShell from "./components/LayoutShell.jsx";
 import CommandPalette from "./components/CommandPalette.jsx";
 import AskInsightsView from "./workspaces/AskInsightsView.jsx";
@@ -10,48 +10,7 @@ import SettingsView from "./workspaces/SettingsView.jsx";
 import GuideView from "./workspaces/GuideView.jsx";
 
 export default function App() {
-  const [unlocked, setUnlocked] = useState(false);
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    const lock = () => { setOwnerKey(""); setUnlocked(false); };
-    window.addEventListener("datapilot-locked", lock);
-    return () => window.removeEventListener("datapilot-locked", lock);
-  }, []);
-
-  async function unlock(event) {
-    event.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      setOwnerKey(event.currentTarget.elements.keyInput.value);
-      await api.getConfig();
-      setUnlocked(true);
-    } catch (err) {
-      setOwnerKey("");
-      setError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  if (unlocked) return <Workspace />;
-  return (
-    <main className="min-h-screen bg-paper grid place-items-center p-6">
-      <form onSubmit={unlock} className="bg-sheet border border-rule p-8 space-y-4 w-full max-w-sm">
-        <h1 className="text-2xl font-semibold">DataPilot</h1>
-        <label className="block">Workspace key
-          <input className="block w-full border border-rule p-2 mt-2" name="keyInput"
-            required type="password" autoComplete="off" disabled={busy} />
-        </label>
-        {error && <p role="alert" className="text-vermilion">{error}</p>}
-        <button className="bg-ink text-white px-4 py-2" disabled={busy}>
-          {busy ? "Checking?" : "Unlock workspace"}
-        </button>
-        <p className="text-sm">Reload this tab to lock the workspace.</p>
-      </form>
-    </main>
-  );
+  return <Workspace />;
 }
 
 function Workspace() {
