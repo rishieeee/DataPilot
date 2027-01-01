@@ -38,6 +38,7 @@ frontend/node_modules/
 data/user_datasets/
 data/db_connections.json
 data/mcp_connections.json
+data/offline_aliases.json
 secrets/
 data/local_models/
 frontend/dist/

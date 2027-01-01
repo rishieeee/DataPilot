@@ -493,6 +493,7 @@ def workbench_ask(req: WorkbenchAskRequest, request: Request) -> WorkbenchAskRes
             exec_fn=lambda s: execute_local_sql(src_id, s, max_rows=settings.max_rows),
             started_at=started_at,
             session_id=req.session_id,
+            source_id=src_id,
         )
 
     if src_type == "database" and src_id:
@@ -511,6 +512,7 @@ def workbench_ask(req: WorkbenchAskRequest, request: Request) -> WorkbenchAskRes
             exec_fn=lambda s: execute_db_sql(src_id, s, max_rows=settings.max_rows),
             started_at=started_at,
             session_id=req.session_id,
+            source_id=src_id,
         )
 
     if src_type == "mcp" and src_id:
@@ -566,6 +568,7 @@ def workbench_ask(req: WorkbenchAskRequest, request: Request) -> WorkbenchAskRes
                 ).get("rows", []),
                 started_at=started_at,
                 session_id=req.session_id,
+                source_id=picked["source_id"],
             )
 
         # External services cannot guarantee the requested model or local execution.
@@ -1497,6 +1500,28 @@ def api_delete_database(conn_id: str) -> dict[str, Any]:
     if not delete_connection(conn_id):
         raise HTTPException(status_code=404, detail="Database connection not found.")
     return {"deleted": True, "conn_id": conn_id}
+
+
+class OfflineAliasesRequest(BaseModel):
+    aliases: dict[str, str] = Field(default_factory=dict)
+
+
+@router.get("/offline/aliases/{source_id}")
+def api_get_offline_aliases(source_id: str) -> dict[str, Any]:
+    from src.offline_aliases import get_source_aliases
+
+    return {"source_id": source_id, "aliases": get_source_aliases(source_id)}
+
+
+@router.put("/offline/aliases/{source_id}")
+def api_put_offline_aliases(source_id: str, req: OfflineAliasesRequest) -> dict[str, Any]:
+    from src.offline_aliases import set_source_aliases
+
+    try:
+        saved = set_source_aliases(source_id, req.aliases)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"source_id": source_id, "aliases": saved}
 
 
 # ---------------------------------------------------------------------------

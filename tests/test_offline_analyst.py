@@ -381,3 +381,139 @@ def test_distinct_data_types_metadata_and_real_data_type_column(monkeypatch):
     assert miss_body["rows"] is None
     assert miss_body["guardrails"]["passed"] is True
     assert "salary" in miss_body["explanation"].lower()
+
+
+def test_phase1_value_aliases_autogroup_grammar_and_pii_skip():
+    from src.offline_analyst import sample_categorical_values
+    from src.schema import Column, SchemaContext, Table
+
+    schema = SchemaContext(
+        tables=(
+            Table(
+                project="db_mysql",
+                dataset="",
+                name="user_details",
+                columns=(
+                    Column("user_id", "INTEGER"),
+                    Column("username", "VARCHAR(255)"),
+                    Column("first_name", "VARCHAR(50)"),
+                    Column("last_name", "VARCHAR(50)"),
+                    Column("gender", "VARCHAR(10)"),
+                    Column("password", "VARCHAR(50)"),
+                    Column("status", "TINYINT"),
+                ),
+            ),
+        )
+    )
+    sampled_queries = []
+
+    def fake_exec(sql):
+        sampled_queries.append(sql)
+        return [{"gender": "Female"}, {"gender": "Male"}]
+
+    vals = sample_categorical_values(schema.tables[0], fake_exec, dialect="mysql")
+    assert vals == {"gender": ["Female", "Male"]}
+    assert all("password" not in q.lower() and "username" not in q.lower() for q in sampled_queries)
+
+    # Alias value filter: "how many women" -> WHERE LOWER(gender) = 'female'
+    f_res = parse_question_to_sql("how many women are there", schema, dialect="mysql", sample_values=vals)
+    assert f_res["kind"] == "aggregate"
+    assert "COUNT(*)" in f_res["sql"]
+    assert "LOWER(`gender`) = 'female'" in f_res["sql"]
+
+    # Value comparison: "how many males and females" -> GROUP BY gender
+    cmp_res = parse_question_to_sql("how many males and females are there", schema, dialect="mysql", sample_values=vals)
+    assert cmp_res["kind"] == "aggregate"
+    assert "GROUP BY `gender`" in cmp_res["sql"]
+
+    # Standalone distribution phrasing
+    dist_res = parse_question_to_sql("distribution of gender", schema, dialect="mysql")
+    assert dist_res["kind"] == "aggregate"
+    assert "GROUP BY `gender`" in dist_res["sql"]
+
+    # Text pattern rules: starts with / ends with / IN
+    sw = parse_question_to_sql("users where username starts with ro", schema, dialect="mysql")
+    assert "LIKE 'ro%'" in sw["sql"]
+    ew = parse_question_to_sql("users where username ends with 8", schema, dialect="mysql")
+    assert "LIKE '%8'" in ew["sql"]
+    inf = parse_question_to_sql("users where gender in (Male, Female)", schema, dialect="mysql")
+    assert "IN ('male', 'female')" in inf["sql"]
+
+    # Relative date & year filters (MySQL + SQLite)
+    ord_schema = SchemaContext(
+        tables=(Table("db", "", "orders", (Column("id", "INT"), Column("amount", "FLOAT"), Column("order_date", "DATE"))),)
+    )
+    yr_mysql = parse_question_to_sql("total amount in 2026", ord_schema, dialect="mysql")
+    assert "YEAR(`order_date`) = 2026" in yr_mysql["sql"]
+    last_mysql = parse_question_to_sql("total amount in last 30 days", ord_schema, dialect="mysql")
+    assert "DATE_SUB(CURRENT_DATE, INTERVAL 30 DAY)" in last_mysql["sql"]
+
+    # MongoDB parity: filters, distinct, duplicates, missing
+    import json
+    m_flt = parse_question_to_sql("show orders where amount > 100", ord_schema, dialect="mongodb")
+    assert json.loads(m_flt["sql"])["filter"] == {"amount": {"$gt": 100}}
+    m_dist = parse_question_to_sql("unique order_date", ord_schema, dialect="mongodb")
+    assert m_dist["kind"] == "distinct"
+    m_dup = parse_question_to_sql("find duplicate amount", ord_schema, dialect="mongodb")
+    assert m_dup["kind"] == "duplicates"
+    m_miss = parse_question_to_sql("check missing values", ord_schema, dialect="mongodb")
+    assert m_miss["kind"] == "data_quality"
+
+
+def test_phase2_ambiguity_receipt_confidence_and_aliases(tmp_path, monkeypatch):
+    import pytest
+    from src import offline_aliases
+    from src.schema import Column, SchemaContext, Table
+
+    monkeypatch.setattr(offline_aliases, "ALIASES_PATH", tmp_path / "offline_aliases.json")
+
+    schema = SchemaContext(
+        tables=(
+            Table(
+                project="db_mysql",
+                dataset="",
+                name="user_details",
+                columns=(
+                    Column("user_id", "INTEGER"),
+                    Column("username", "VARCHAR(255)"),
+                    Column("first_name", "VARCHAR(50)"),
+                    Column("last_name", "VARCHAR(50)"),
+                    Column("gender", "VARCHAR(10)"),
+                    Column("status", "TINYINT"),
+                ),
+            ),
+        )
+    )
+
+    # 1. Ambiguous column reference returns clarification instead of guessing
+    amb = parse_question_to_sql("sort by name", schema, dialect="mysql")
+    assert amb["kind"] == "clarification"
+    assert amb["sql"] is None
+    assert "first_name" in amb["explanation"] and "last_name" in amb["explanation"]
+
+    # 2. Exact confidence calibration on "how many total rows are there" + receipt
+    cnt = parse_question_to_sql("how many total rows are there", schema, dialect="mysql")
+    assert cnt["confidence"] >= 0.9
+    assert cnt["receipt"]["table"] == "user_details"
+    assert cnt["receipt"]["operation"] == "aggregate"
+    assert cnt["receipt"]["unmatched"] == []
+
+    # 3. User-approved per-source alias dictionary (and strict SQL-injection rejection)
+    saved = offline_aliases.set_source_aliases("db_mysql_test", {"active": "status = 1", "inactive": "status = 0"})
+    assert saved == {"active": "status = 1", "inactive": "status = 0"}
+    with pytest.raises(ValueError):
+        offline_aliases.set_source_aliases("db_mysql_test", {"bad": "1 = 1; DROP TABLE user_details"})
+
+    aliased = parse_question_to_sql(
+        "how many active users", schema, dialect="mysql", aliases=offline_aliases.get_source_aliases("db_mysql_test")
+    )
+    assert aliased["kind"] == "aggregate"
+    assert "`status` = 1" in aliased["sql"]
+    assert aliased["receipt"]["filters"] == ["`status` = 1"]
+
+    # 4. Alias API round-trip
+    put_res = client.put("/api/offline/aliases/db_api_test", json={"aliases": {"active": "status = 1"}})
+    assert put_res.status_code == 200
+    assert client.get("/api/offline/aliases/db_api_test").json()["aliases"] == {"active": "status = 1"}
+    bad_res = client.put("/api/offline/aliases/db_api_test", json={"aliases": {"x": "status = 1 OR 1=1"}})
+    assert bad_res.status_code == 400

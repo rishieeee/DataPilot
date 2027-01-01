@@ -23,8 +23,11 @@ from typing import Any, Callable
 
 from src.offline_semantic import (
     SYNONYMS,
+    VALUE_ALIASES,
     fuzzy_match_token_to_column,
+    match_column_semantic,
     match_intent_semantic,
+    match_value_semantic,
 )
 from src.schema import Column, SchemaContext, Table
 
@@ -60,6 +63,8 @@ _NOISE_WORDS = {
     "monthly", "yearly", "annually", "entries", "entry", "tell", "about",
     "which", "costs", "cost", "typical", "peek", "info", "information", "names",
     "types", "exist", "dataset", "file", "collection", "documents", "at", "be",
+    "there", "here", "have", "has", "does", "do", "did", "was", "were",
+    "starts", "start", "begins", "begin", "ends", "end", "available", "users", "user",
 }
 
 
@@ -165,6 +170,11 @@ def _tokens(text: str) -> list[str]:
     return [t for t in _norm(text).split() if t]
 
 
+def pick_table_for_question(question: str, schema: SchemaContext) -> Table:
+    """Public helper returning the best-matching table for a question."""
+    return _pick_table(question, schema)
+
+
 def _pick_table(question: str, schema: SchemaContext) -> Table:
     q_norm = _norm(question)
     q_toks = set(_tokens(question))
@@ -263,6 +273,15 @@ def _match_column(phrase: str, columns: tuple[Column, ...], prefer_numeric: bool
         matched_name = fuzzy_match_token_to_column(tok, cand_names, cutoff=0.78)
         if matched_name:
             return next((c for c in candidates if c.name == matched_name), None)
+
+    # Local ONNX semantic embedding fallback (strict threshold + margin guard)
+    sem_phrase = " ".join(t for t in p_toks if t not in _NOISE_WORDS and len(t) >= 3)
+    if sem_phrase:
+        sem_col, _ = match_column_semantic(
+            sem_phrase, cand_names, min_score=0.66, min_margin=0.06, allow_download=False
+        )
+        if sem_col:
+            return next((c for c in candidates if c.name == sem_col), None)
     return None
 
 
@@ -355,19 +374,35 @@ def _best_default_date(columns: tuple[Column, ...]) -> Column | None:
     return None
 
 
+_SKIP_SAMPLE_COL_TOKENS = {
+    "id", "user_id", "password", "passwd", "pwd", "hash", "token", "secret",
+    "api_key", "key", "email", "phone", "mobile", "ssn", "address",
+    "description", "name", "first_name", "last_name", "username",
+}
+
+
 def sample_categorical_values(
     table: Table,
     execute_fn: Callable[[str], list[dict[str, Any]]],
     dialect: str = "sqlite",
     max_cols: int = 8,
     max_vals: int = 40,
+    check_fn: Callable[[str], Any] | None = None,
 ) -> dict[str, list[str]]:
-    """Safely sample distinct low-cardinality text values for value-aware filtering."""
+    """Safely sample distinct low-cardinality text values for value-aware filtering.
+
+    Skips likely PII/secret columns and checks guardrails when `check_fn` is provided.
+    """
     if dialect.lower() == "mongodb":
         return {}
     tref = format_table_ref(table, dialect)
     out: dict[str, list[str]] = {}
-    text_cols = [c for c in table.columns if _is_text(c) and c.name.lower() not in ("id", "description", "name")][:max_cols]
+    text_cols = [
+        c for c in table.columns
+        if _is_text(c)
+        and c.name.lower() not in _SKIP_SAMPLE_COL_TOKENS
+        and not any(tok in c.name.lower() for tok in ("pass", "secret", "token", "hash", "ssn"))
+    ][:max_cols]
     for c in text_cols:
         qc = quote_ident(c.name, dialect)
         sql = format_select_sql(
@@ -378,6 +413,13 @@ def sample_categorical_values(
             limit=max_vals + 1,
             distinct=True,
         )
+        if check_fn is not None:
+            try:
+                chk = check_fn(sql)
+                if not getattr(chk, "passed", True):
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
         try:
             rows = execute_fn(sql)
             vals = [str(list(r.values())[0]).strip() for r in rows if list(r.values())[0] is not None]
@@ -389,17 +431,50 @@ def sample_categorical_values(
     return out
 
 
+def _escape_sql_str(val: str) -> str:
+    return val.replace("'", "''")
+
+
 def _extract_where_clauses(
     question: str,
     columns: tuple[Column, ...],
     dialect: str,
     sample_values: dict[str, list[str]] | None = None,
-) -> tuple[list[str], set[str]]:
-    """Parse SQL-style, natural-language, exclusion, and value-linked WHERE filters."""
+    return_value_groups: bool = False,
+    aliases: dict[str, str] | None = None,
+) -> tuple[list[str], set[str]] | tuple[list[str], set[str], list[Column]]:
+    """Parse SQL-style, alias, natural-language, date, text-pattern, exclusion, and value-linked WHERE filters."""
     clauses: list[str] = []
     seen_cols: set[str] = set()
     consumed: set[str] = set()
+    auto_group_cols: list[Column] = []
     q_lower = question.lower()
+    d = dialect.lower()
+
+    # 0. User-approved per-source domain aliases (e.g. "active" -> "status = 1")
+    if aliases:
+        from src.offline_aliases import validate_alias_predicate
+
+        col_lookup = {c.name.casefold(): c for c in columns}
+        q_norm_alias = _norm(question)
+        for term, expr in aliases.items():
+            t_norm = _norm(term)
+            if not t_norm or not re.search(rf"\b{re.escape(t_norm)}\b", q_norm_alias):
+                continue
+            try:
+                col_raw, op_sql, lit = validate_alias_predicate(expr)
+            except ValueError:
+                continue
+            col = col_lookup.get(col_raw.casefold())
+            if not col or col.name in seen_cols:
+                continue
+            qc = quote_ident(col.name, dialect)
+            if lit is None:
+                clauses.append(f"{qc} {op_sql}")
+            else:
+                clauses.append(f"{qc} {op_sql} {lit}")
+            seen_cols.add(col.name)
+            consumed.update(t_norm.split())
 
     # 1. Explicit operators
     for m in re.finditer(
@@ -415,6 +490,22 @@ def _extract_where_clauses(
             clauses.append(f"{quote_ident(col.name, dialect)} {op} {raw_val}")
             seen_cols.add(col.name)
             consumed.update(_tokens(m.group(0)))
+
+    # 1b. `col in (a, b, c)`
+    for m in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s+(not\s+)?in\s*\(([^)]+)\)", q_lower):
+        col = _match_column(m.group(1), columns)
+        if col and col.name not in seen_cols:
+            neg = "NOT " if m.group(2) else ""
+            raw_items = [it.strip().strip("'\"") for it in m.group(3).split(",") if it.strip().strip("'\"")]
+            if raw_items:
+                if all(re.fullmatch(r"-?\d+(?:\.\d+)?", it) for it in raw_items):
+                    list_sql = ", ".join(raw_items)
+                    clauses.append(f"{quote_ident(col.name, dialect)} {neg}IN ({list_sql})")
+                else:
+                    list_sql = ", ".join(f"'{_escape_sql_str(it.lower())}'" for it in raw_items)
+                    clauses.append(f"LOWER({quote_ident(col.name, dialect)}) {neg}IN ({list_sql})")
+                seen_cols.add(col.name)
+                consumed.update(_tokens(m.group(0)))
 
     # 2. `col between X and Y`
     for m in re.finditer(
@@ -453,17 +544,21 @@ def _extract_where_clauses(
                 seen_cols.add(num_col.name)
                 consumed.update(_tokens(sm.group(0)))
 
-    # 4. `col contains/includes/like word`
-    for m in re.finditer(
-        r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s+(?:contains?|includes?|like)\s+'?([a-zA-Z0-9_\- ]{1,30}?)'?(?:\s+(?:and|or|limit|order|top|$)|$)",
-        q_lower,
-    ):
-        col = _match_column(m.group(1), columns, prefer_numeric=False)
-        val = m.group(2).strip().replace("'", "''")
-        if col and val and col.name not in seen_cols:
-            clauses.append(f"LOWER({quote_ident(col.name, dialect)}) LIKE '%{val}%'")
-            seen_cols.add(col.name)
-            consumed.update(_tokens(m.group(0)))
+    # 4. `col starts with/begins with/ends with/contains/includes/like word`
+    text_pat_rules = [
+        (r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s+(?:starts?|begins?)\s+with\s+'?([a-zA-Z0-9_\- ]{1,30}?)'?(?:\s+(?:and|or|limit|order|top|$)|$)", "{val}%"),
+        (r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s+ends?\s+with\s+'?([a-zA-Z0-9_\- ]{1,30}?)'?(?:\s+(?:and|or|limit|order|top|$)|$)", "%{val}"),
+        (r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s+(?:contains?|includes?|like)\s+'?([a-zA-Z0-9_\- ]{1,30}?)'?(?:\s+(?:and|or|limit|order|top|$)|$)", "%{val}%"),
+    ]
+    for pat, tmpl in text_pat_rules:
+        for m in re.finditer(pat, q_lower):
+            col = _match_column(m.group(1), columns, prefer_numeric=False)
+            val = _escape_sql_str(m.group(2).strip())
+            if col and val and col.name not in seen_cols:
+                like_val = tmpl.format(val=val)
+                clauses.append(f"LOWER({quote_ident(col.name, dialect)}) LIKE '{like_val}'")
+                seen_cols.add(col.name)
+                consumed.update(_tokens(m.group(0)))
 
     # 5. `col is null` / `col is not null`
     for m in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s+is\s+(not\s+)?null\b", q_lower):
@@ -484,32 +579,115 @@ def _extract_where_clauses(
             continue
         col = _match_column(raw_col, columns, prefer_numeric=False)
         if col and col.name not in seen_cols:
-            safe_val = raw_val.replace("'", "''")
+            safe_val = _escape_sql_str(raw_val)
             clauses.append(f"LOWER({quote_ident(col.name, dialect)}) = '{safe_val}'")
             seen_cols.add(col.name)
             consumed.update(_tokens(m.group(0)))
 
-    # 7. Value-Aware Filter Linking (matches sampled distinct values directly in question!)
+    # 6b. Year & relative date filters when a date column exists
+    dcol = _best_default_date(columns)
+    if dcol and dcol.name not in seen_cols:
+        qd = quote_ident(dcol.name, dialect)
+        ym = re.search(r"\bin\s+(19\d{2}|20\d{2})\b", q_lower)
+        lm = re.search(r"\blast\s+(\d{1,3})\s+(days?|months?)\b", q_lower)
+        if ym:
+            yr = ym.group(1)
+            if d in ("mysql", "mariadb", "tsql"):
+                clauses.append(f"YEAR({qd}) = {yr}")
+            elif d in ("postgres", "postgresql", "redshift", "duckdb"):
+                clauses.append(f"EXTRACT(YEAR FROM {qd}) = {yr}")
+            else:
+                clauses.append(f"strftime('%Y', {qd}) = '{yr}'")
+            seen_cols.add(dcol.name)
+            consumed.update(_tokens(ym.group(0)))
+        elif lm:
+            n_val = int(lm.group(1))
+            unit = "MONTH" if lm.group(2).startswith("month") else "DAY"
+            if d in ("mysql", "mariadb"):
+                clauses.append(f"{qd} >= DATE_SUB(CURRENT_DATE, INTERVAL {n_val} {unit})")
+            elif d in ("postgres", "postgresql", "redshift"):
+                clauses.append(f"{qd} >= CURRENT_DATE - INTERVAL '{n_val} {unit.lower()}s'")
+            elif d == "tsql":
+                clauses.append(f"{qd} >= DATEADD({unit}, -{n_val}, GETDATE())")
+            else:
+                clauses.append(f"{qd} >= DATE('now', '-{n_val} {unit.lower()}s')")
+            seen_cols.add(dcol.name)
+            consumed.update(_tokens(lm.group(0)))
+
+    # 7. Value-Aware Filter Linking (exact + aliases + local ONNX value matching!)
     if sample_values:
         q_norm = _norm(question)
+        q_toks = [t for t in _tokens(question) if len(t) >= 3 and t not in _NOISE_WORDS]
+        col_map = {c.name: c for c in columns}
         for col_name, vals in sample_values.items():
-            if col_name in seen_cols:
+            if col_name in seen_cols or col_name not in col_map:
                 continue
-            # Prefer longer values first so "Women's Clothing" beats "Clothing"
+            matched_vals: list[tuple[str, bool, set[str]]] = []
+            used_val_norms: set[str] = set()
+
+            # Pass A: Exact sampled value match (longest first so "Women's Clothing" beats "Clothing")
             for val in sorted(vals, key=len, reverse=True):
                 v_norm = _norm(val)
-                if len(v_norm) < 3 or v_norm in _NOISE_WORDS:
+                if len(v_norm) < 3 or v_norm in _NOISE_WORDS or v_norm in used_val_norms:
                     continue
                 if re.search(rf"\b{re.escape(v_norm)}\b", q_norm):
-                    # Check negation (`excluding red`, `except red`, `not red`, `without red`)
                     neg = bool(re.search(rf"\b(?:excluding|exclude|except|without|not)\s+(?:the\s+)?{re.escape(v_norm)}\b", q_norm))
-                    op = "!=" if neg else "="
-                    safe_v = val.lower().replace("'", "''")
-                    clauses.append(f"LOWER({quote_ident(col_name, dialect)}) {op} '{safe_v}'")
-                    seen_cols.add(col_name)
-                    consumed.update(v_norm.split())
-                    break
+                    matched_vals.append((val, neg, set(v_norm.split())))
+                    used_val_norms.add(v_norm)
 
+            # Pass B: Natural value aliases (e.g. "women"/"females" -> "Female", "men"/"males" -> "Male")
+            for tok in q_toks:
+                if tok in consumed:
+                    continue
+                for canon, aliases in VALUE_ALIASES.items():
+                    if tok in aliases:
+                        real_v = next((v for v in vals if _norm(v) == canon), None)
+                        if real_v and _norm(real_v) not in used_val_norms:
+                            neg = bool(re.search(rf"\b(?:excluding|exclude|except|without|not)\s+(?:the\s+)?{re.escape(tok)}\b", q_norm))
+                            matched_vals.append((real_v, neg, {tok}))
+                            used_val_norms.add(_norm(real_v))
+
+            # Pass C: Local ONNX embedding value match on single remaining content tokens (only if nothing matched yet)
+            if not matched_vals and len(vals) <= 25:
+                for tok in q_toks:
+                    if tok in consumed or tok in _tokens(col_name):
+                        continue
+                    sem_v, _ = match_value_semantic(tok, vals, min_score=0.76, min_margin=0.06, allow_download=False)
+                    if sem_v and _norm(sem_v) not in used_val_norms:
+                        neg = bool(re.search(rf"\b(?:excluding|exclude|except|without|not)\s+(?:the\s+)?{re.escape(tok)}\b", q_norm))
+                        matched_vals.append((sem_v, neg, {tok}))
+                        used_val_norms.add(_norm(sem_v))
+                        break
+
+            # If 2+ distinct positive values from the SAME column appear:
+            # auto-group only when an aggregation/comparison intent is present ("how many males and females");
+            # otherwise emit WHERE col IN (...) ("show black and red products").
+            pos_vals = [mv for mv in matched_vals if not mv[1]]
+            has_agg_intent = bool(re.search(
+                r"\b(count|how many|number of|total|sum|avg|average|mean|min|max|breakdown|distribution|compare|vs|versus|each)\b",
+                q_lower,
+            ))
+            if len(pos_vals) >= 2 and return_value_groups and has_agg_intent:
+                auto_group_cols.append(col_map[col_name])
+                seen_cols.add(col_name)
+                for _, _, toks_u in pos_vals:
+                    consumed.update(toks_u)
+            elif len(pos_vals) >= 2:
+                vals_sql = ", ".join(f"'{_escape_sql_str(v.lower())}'" for v, _, _ in pos_vals)
+                clauses.append(f"LOWER({quote_ident(col_name, dialect)}) IN ({vals_sql})")
+                seen_cols.add(col_name)
+                for _, _, toks_u in pos_vals:
+                    consumed.update(toks_u)
+            elif len(matched_vals) == 1:
+                val, neg, toks_u = matched_vals[0]
+                op = "!=" if neg else "="
+                safe_v = _escape_sql_str(val.lower())
+                clauses.append(f"LOWER({quote_ident(col_name, dialect)}) {op} '{safe_v}'")
+                seen_cols.add(col_name)
+                consumed.update(toks_u)
+
+    if return_value_groups:
+        return clauses, consumed, auto_group_cols
     return clauses, consumed
 
 
@@ -527,12 +705,14 @@ def _build_confidence(
     ignored = [t for t in meaningful if t not in consumed_tokens]
 
     if not meaningful:
-        score = semantic_score if semantic_score is not None else 0.9
+        score = semantic_score if semantic_score is not None else 0.92
     else:
         matched_ratio = (len(meaningful) - len(ignored)) / len(meaningful)
-        score = round(max(0.25, min(0.99, 0.45 + 0.50 * matched_ratio)), 2)
+        score = round(max(0.25, min(0.98, 0.45 + 0.50 * matched_ratio)), 2)
         if semantic_score is not None:
             score = round(max(score, min(0.92, semantic_score)), 2)
+    if semantic_backend == "tfidf_numpy":
+        score = round(max(0.25, score - 0.08), 2)
 
     warning = None
     if ignored:
@@ -544,6 +724,28 @@ def _build_confidence(
         "warning": warning,
         "semantic_backend": semantic_backend,
     }
+
+
+def _find_ambiguous_column_candidates(
+    phrase: str,
+    columns: tuple[Column, ...],
+) -> list[str]:
+    """Return 2+ column names when a phrase equally matches multiple columns (no exact match)."""
+    p_toks = [t for t in _tokens(phrase) if len(t) >= 3 and t not in _NOISE_WORDS]
+    if not p_toks:
+        return []
+    col_norms = {c.name: _norm(c.name) for c in columns}
+    # If there's an exact match, it's never ambiguous
+    p_norm = _norm(phrase)
+    if any(cn == p_norm for cn in col_norms.values()):
+        return []
+    for tok in p_toks:
+        if any(cn == tok for cn in col_norms.values()):
+            return []
+        matches = [c.name for c in columns if tok in col_norms[c.name].split()]
+        if len(matches) >= 2:
+            return matches[:4]
+    return []
 
 
 def _unsupported_response(table: Table, question: str, backend: str = "tfidf_numpy") -> dict[str, Any]:
@@ -731,12 +933,19 @@ def parse_question_to_sql(
     max_rows: int = 500,
     sample_values: dict[str, list[str]] | None = None,
     allow_embedding_download: bool = False,
+    aliases: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Deterministically + semantically translate plain English to SQL offline."""
     if not schema.tables:
         raise ValueError("No tables available in schema.")
 
     if dialect.lower() == "mongodb":
+        if re.search(
+            r"\b(compose|sonnet|poem|essay|story|joke|predict|forecast|quantum|capital of|write a\s+(?:python|script|code|program)|why\s+did)\b",
+            question.lower(),
+        ):
+            t0 = _pick_table(question, schema)
+            return _unsupported_response(t0, question)
         return parse_question_to_mongo_query(question, schema, max_rows=max_rows)
 
     table = _pick_table(question, schema)
@@ -744,6 +953,13 @@ def parse_question_to_sql(
     cols = table.columns
     q_lower = question.lower().strip()
     d = dialect.lower()
+
+    # Early honest refusal for clearly non-SQL / creative / causal / forecasting prompts
+    if re.search(
+        r"\b(compose|sonnet|poem|essay|story|joke|predict|forecast|quantum|capital of|write a\s+(?:python|script|code|program)|why\s+did)\b",
+        q_lower,
+    ):
+        return _unsupported_response(table, question)
 
     # Check if a second table is needed for a key-based JOIN
     join_clause: str | None = None
@@ -766,13 +982,51 @@ def parse_question_to_sql(
     if top_m:
         limit = max(1, min(int(top_m.group(1)), max_rows))
 
-    where_clauses, where_consumed = _extract_where_clauses(question, active_cols, dialect, sample_values=sample_values)
+    where_clauses, where_consumed, auto_group_cols = _extract_where_clauses(
+        question, active_cols, dialect, sample_values=sample_values, return_value_groups=True, aliases=aliases
+    )
     mentioned_cols, col_consumed = _find_mentioned_columns(question, active_cols)
     consumed = set(where_consumed) | set(col_consumed)
 
     def _finish(result: dict[str, Any], sem_score: float | None = None, sem_backend: str | None = None) -> dict[str, Any]:
         meta = _build_confidence(question, table, consumed, semantic_score=sem_score, semantic_backend=sem_backend)
-        return {**result, **meta}
+        receipt = {
+            "table": result.get("table", table.name),
+            "operation": result.get("kind", "query"),
+            "filters": list(where_clauses),
+            "unmatched": meta.get("ignored_tokens", []),
+        }
+        return {**result, **meta, "receipt": receipt}
+
+    # Ambiguity check on explicit column target clauses (e.g. "sort by name", "unique name", "group by name")
+    ambig_m = re.search(
+        r"\b(?:sort\s+by|order\s+by|group(?:ed)?\s+by|by|per|distinct|unique|duplicate|duplicates\s+in)\s+([a-zA-Z_][a-zA-Z0-9_]*)\b",
+        q_lower,
+    )
+    if ambig_m and not where_clauses:
+        amb_phrase = ambig_m.group(1)
+        cands = _find_ambiguous_column_candidates(amb_phrase, active_cols)
+        if len(cands) >= 2:
+            quoted_cands = ", ".join(f"'{c}'" for c in cands)
+            return {
+                "sql": None,
+                "table": table.name,
+                "kind": "clarification",
+                "confidence": 0.4,
+                "ignored_tokens": [],
+                "warning": f"Ambiguous column '{amb_phrase}' matches multiple columns.",
+                "semantic_backend": None,
+                "receipt": {
+                    "table": table.name,
+                    "operation": "clarification",
+                    "filters": [],
+                    "unmatched": [amb_phrase],
+                },
+                "explanation": (
+                    f"'{amb_phrase}' is ambiguous on table '{table.name}' — it matches {quoted_cands}. "
+                    f"Please re-ask specifying the exact column name."
+                ),
+            }
 
     # --- Explicit High-Precision Rules ---
 
@@ -823,8 +1077,11 @@ def parse_question_to_sql(
     if meta is not None:
         return _finish(meta)
 
-    # 4. Null / Missing values
-    if re.search(r"\b(null|missing|empty|blank)\s*(values?|cells?|counts?|check)?\b", q_lower):
+    # 4. Null / Missing values (skip when the user wrote an explicit `WHERE col IS [NOT] NULL` filter)
+    if (
+        re.search(r"\b(null|missing|empty|blank)\s*(values?|cells?|counts?|check)?\b", q_lower)
+        and not re.search(r"\bwhere\b.*\bis\s+(?:not\s+)?null\b", q_lower)
+    ):
         exprs = []
         for c in cols[:25]:
             qc = quote_ident(c.name, dialect)
@@ -922,7 +1179,7 @@ def parse_question_to_sql(
 
     group_cols: list[Column] = []
     for gm in re.finditer(
-        r"\b(?:by|per|across|for each|grouped by)\s+([a-zA-Z0-9_\s]{2,35}?)(?:\s+(?:where|in|for|with|having|order|top|limit|and|,|$)|$)",
+        r"(?<!sort )(?<!order )\b(?:by|per|across|for each|grouped by|breakdown of|distribution of)\s+([a-zA-Z0-9_\s]{2,35}?)(?:\s+(?:where|in|for|with|having|order|top|limit|and|,|$)|$)",
         q_lower,
     ):
         phrase = gm.group(1).strip()
@@ -934,6 +1191,13 @@ def parse_question_to_sql(
             consumed.update(_tokens(dim.name))
             consumed.update(_tokens(phrase))
             qc = quote_ident(dim.name, dialect)
+            group_exprs.append((qc, qc))
+
+    # Apply auto-grouping when 2+ values from the same sampled column are compared (e.g. "males and females")
+    for acol in auto_group_cols:
+        if acol not in group_cols:
+            group_cols.append(acol)
+            qc = quote_ident(acol.name, dialect)
             group_exprs.append((qc, qc))
 
     # 9. HAVING threshold (`categories with more than 2 products`, `having count > 3`)
@@ -1158,6 +1422,49 @@ def parse_question_to_sql(
     return _unsupported_response(table, question, backend=sem_backend)
 
 
+def _extract_mongo_filter(question: str, cols: tuple[Column, ...]) -> dict[str, Any]:
+    """Parse common equality, numeric comparison, regex contains, and null checks into Mongo filter dict."""
+    flt: dict[str, Any] = {}
+    q_lower = question.lower()
+    op_map = {">": "$gt", ">=": "$gte", "<": "$lt", "<=": "$lte", "!=": "$ne", "<>": "$ne", "=": "$eq"}
+
+    for m in re.finditer(
+        r"\b([a-zA-Z_][a-zA-Z0-9_\s]{0,25}?)\s*(=|!=|<>|>=|<=|>|<)\s*('[^']*'|\"[^\"]*\"|-?\d+(?:\.\d+)?)\b",
+        question,
+    ):
+        col = _match_column(m.group(1), cols)
+        if not col or col.name in flt:
+            continue
+        raw = m.group(3)
+        if (raw.startswith("'") and raw.endswith("'")) or (raw.startswith('"') and raw.endswith('"')):
+            val: Any = raw[1:-1]
+        elif "." in raw:
+            val = float(raw)
+        else:
+            val = int(raw)
+        mop = op_map[m.group(2)]
+        flt[col.name] = val if mop == "$eq" else {mop: val}
+
+    for m in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s+(?:contains?|includes?|like)\s+'?([a-zA-Z0-9_\- ]{1,30}?)'?(?:\s+(?:and|or|limit|$)|$)", q_lower):
+        col = _match_column(m.group(1), cols, prefer_numeric=False)
+        if col and col.name not in flt:
+            flt[col.name] = {"$regex": re.escape(m.group(2).strip()), "$options": "i"}
+
+    for m in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s+is\s+(not\s+)?null\b", q_lower):
+        col = _match_column(m.group(1), cols)
+        if col and col.name not in flt:
+            flt[col.name] = {"$ne": None} if m.group(2) else None
+
+    for m in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s+(?:is|equals?)\s+([a-zA-Z][a-zA-Z0-9_\-]*)\b", q_lower):
+        if m.group(2) in ("null", "not", "empty", "missing", "greater", "less", "above", "below", "between", "at"):
+            continue
+        col = _match_column(m.group(1), cols, prefer_numeric=False)
+        if col and col.name not in flt:
+            flt[col.name] = {"$regex": f"^{re.escape(m.group(2))}$", "$options": "i"}
+
+    return flt
+
+
 def parse_question_to_mongo_query(
     question: str,
     schema: SchemaContext,
@@ -1167,6 +1474,7 @@ def parse_question_to_mongo_query(
     table = _pick_table(question, schema)
     cols = table.columns
     q_lower = question.lower().strip()
+    mongo_filter = _extract_mongo_filter(question, cols)
 
     limit = min(max_rows, 100)
     top_m = re.search(r"\b(?:top|first|bottom|last)\s+(\d+)\b", q_lower)
@@ -1180,22 +1488,52 @@ def parse_question_to_mongo_query(
         proj = {c.name: 1 for c in picked}
         if "_id" not in proj:
             proj["_id"] = 0
-        spec = {"collection": table.name, "filter": {}, "projection": proj, "limit": min(limit, 50)}
+        spec = {"collection": table.name, "filter": mongo_filter, "projection": proj, "limit": min(limit, 50)}
         return {"sql": json.dumps(spec, indent=2), "table": table.name, "kind": "column_subset", "confidence": 0.95}
 
     meta = answer_schema_metadata(question, schema, dialect="mongodb")
     if meta is not None:
         return meta
 
-    if re.search(r"\b(show|preview|sample|list|display|all rows|documents)\b", q_lower) and not re.search(
-        r"\b(sum|total|avg|average|mean|count|how many|min|max|by\s+)\b", q_lower
+    # Missing / null check
+    if re.search(r"\b(null|missing|empty|blank)\s*(values?|cells?|counts?|check)?\b", q_lower):
+        or_clauses = [{c.name: None} for c in cols if c.name != "_id"][:15]
+        spec = {"collection": table.name, "pipeline": [{"$match": {"$or": or_clauses}}, {"$count": "missing_docs"}, {"$limit": 1}]}
+        return {"sql": json.dumps(spec, indent=2), "table": table.name, "kind": "data_quality", "confidence": 0.9}
+
+    # Duplicate check
+    if re.search(r"\b(duplicates?|repeated)\b", q_lower):
+        target = _match_column(q_lower, cols) or _best_default_dimension(cols) or cols[0]
+        pipeline = [
+            {"$group": {"_id": f"${target.name}", "count": {"$sum": 1}}},
+            {"$match": {"count": {"$gt": 1}}},
+            {"$project": {"_id": 0, target.name: "$_id", "count": 1}},
+            {"$sort": {"count": -1}},
+            {"$limit": limit},
+        ]
+        return {"sql": json.dumps({"collection": table.name, "pipeline": pipeline}, indent=2), "table": table.name, "kind": "duplicates", "confidence": 0.9}
+
+    # Distinct values
+    if re.search(r"\b(distinct|unique)\b", q_lower) and not re.search(r"\b(count|how many|number of)\b", q_lower):
+        target = _match_column(q_lower, cols) or _best_default_dimension(cols) or cols[0]
+        pipeline = [
+            {"$group": {"_id": f"${target.name}"}},
+            {"$project": {"_id": 0, target.name: "$_id"}},
+            {"$limit": limit},
+        ]
+        if mongo_filter:
+            pipeline.insert(0, {"$match": mongo_filter})
+        return {"sql": json.dumps({"collection": table.name, "pipeline": pipeline}, indent=2), "table": table.name, "kind": "distinct", "confidence": 0.9}
+
+    if (mongo_filter or re.search(r"\b(show|preview|sample|list|display|all rows|documents)\b", q_lower)) and not re.search(
+        r"\b(sum|total|avg|average|mean|count|how many|min|max|by\s+|breakdown|distribution)\b", q_lower
     ):
-        spec = {"collection": table.name, "filter": {}, "limit": min(limit, 50 if not top_m else limit)}
-        return {"sql": json.dumps(spec, indent=2), "table": table.name, "kind": "preview", "confidence": 0.9}
+        spec = {"collection": table.name, "filter": mongo_filter, "limit": min(limit, 50 if not top_m else limit)}
+        return {"sql": json.dumps(spec, indent=2), "table": table.name, "kind": "filtered_select" if mongo_filter else "preview", "confidence": 0.9}
 
     group_col: Column | None = None
     for gm in re.finditer(
-        r"\b(?:by|per|across|for each|grouped by)\s+([a-zA-Z0-9_\s]{2,35}?)(?:\s+(?:where|in|for|with|order|top|limit|and|,|$)|$)",
+        r"\b(?:by|per|across|for each|grouped by|breakdown of|distribution of)\s+([a-zA-Z0-9_\s]{2,35}?)(?:\s+(?:where|in|for|with|order|top|limit|and|,|$)|$)",
         q_lower,
     ):
         dim = _match_column(gm.group(1).strip(), cols, prefer_numeric=False) or _match_column(gm.group(1).strip(), cols)
@@ -1242,7 +1580,10 @@ def parse_question_to_mongo_query(
         agg_alias = "count"
 
     group_id: Any = f"${group_col.name}" if group_col else None
-    pipeline: list[dict[str, Any]] = [{"$group": {"_id": group_id, agg_alias: agg_expr}}]
+    pipeline: list[dict[str, Any]] = []
+    if mongo_filter:
+        pipeline.append({"$match": mongo_filter})
+    pipeline.append({"$group": {"_id": group_id, agg_alias: agg_expr}})
     if group_col:
         pipeline.append({"$project": {"_id": 0, group_col.name: "$_id", agg_alias: 1}})
         pipeline.append({"$sort": {agg_alias: 1 if is_bottom else -1}})

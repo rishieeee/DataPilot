@@ -673,6 +673,19 @@ export default function AskInsightsView({
                 Fallback reason: {result.stages.find((s) => s.id === "sqlgen" && s.status === "fallback").detail}
               </div>
             )}
+            {result.offline_receipt && (
+              <div className="flex flex-wrap items-center gap-1.5 px-3 py-1.5 bg-paper border border-rule rounded-sm font-mono text-[11px] text-slateInk">
+                <span className="uppercase tracking-wider text-mutedInk mr-1">Parsed as:</span>
+                <span>table={result.offline_receipt.table}</span>
+                <span>· op={result.offline_receipt.operation}</span>
+                {result.offline_receipt.filters?.length > 0 && (
+                  <span>· filter={result.offline_receipt.filters.join(" AND ")}</span>
+                )}
+                <span>
+                  · unmatched={result.offline_receipt.unmatched?.length ? result.offline_receipt.unmatched.join(", ") : "none"}
+                </span>
+              </div>
+            )}
             {result.offline_warning && (
               <div className="px-3 py-2 bg-ochreWash/70 border border-ochre/35 rounded-sm text-[12px] text-ochre font-mono">
                 {result.offline_warning}

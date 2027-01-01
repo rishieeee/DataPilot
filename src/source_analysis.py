@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -19,11 +21,43 @@ from src.offline_analyst import (
     answer_schema_metadata,
     explain_rows_offline,
     parse_question_to_sql,
+    pick_table_for_question,
     sample_categorical_values,
 )
 from src.schema import SchemaContext
 
 log = logging.getLogger(__name__)
+
+_SAMPLE_CACHE_LOCK = threading.Lock()
+_SAMPLE_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, list[str]]]] = {}
+_SAMPLE_CACHE_TTL = 300.0
+
+
+def _get_cached_samples(
+    *,
+    source_name: str,
+    table,
+    dialect: str,
+    exec_fn,
+    check_fn,
+) -> dict[str, list[str]]:
+    if dialect.lower() == "mongodb":
+        return {}
+    key = (source_name, table.name, dialect.lower())
+    now = time.time()
+    with _SAMPLE_CACHE_LOCK:
+        cached = _SAMPLE_CACHE.get(key)
+        if cached and (now - cached[0]) < _SAMPLE_CACHE_TTL:
+            return cached[1]
+    try:
+        vals = sample_categorical_values(table, exec_fn, dialect=dialect, check_fn=check_fn)
+    except Exception:  # noqa: BLE001
+        vals = {}
+    with _SAMPLE_CACHE_LOCK:
+        if len(_SAMPLE_CACHE) > 64:
+            _SAMPLE_CACHE.clear()
+        _SAMPLE_CACHE[key] = (now, vals)
+    return vals
 
 
 class PipelineStage(BaseModel):
@@ -55,6 +89,7 @@ class WorkbenchAskResponse(BaseModel):
     offline_warning: str | None = None
     ignored_tokens: list[str] = Field(default_factory=list)
     semantic_backend: str | None = None
+    offline_receipt: dict[str, Any] | None = None
 
 
 def ask_sql_source(
@@ -69,6 +104,7 @@ def ask_sql_source(
     exec_fn,
     started_at: float,
     session_id: str | None,
+    source_id: str | None = None,
 ) -> WorkbenchAskResponse:
     """Shared Q&A runner for uploaded files, connected SQL DBs, and offline BigQuery."""
     settings = get_settings()
@@ -234,33 +270,47 @@ def ask_sql_source(
     offline_warning: str | None = None
     ignored_tokens: list[str] = []
     semantic_backend: str | None = None
+    offline_receipt: dict[str, Any] | None = None
 
     if used_offline:
-        sampled_vals: dict[str, list[str]] = {}
-        if dialect.lower() in ("sqlite", "duckdb") and schema.tables:
-            # Fast local value sampling enables value-aware filters (e.g. "red shoes under 100")
-            try:
-                sampled_vals = sample_categorical_values(schema.tables[0], exec_fn, dialect=dialect)
-            except Exception:  # noqa: BLE001
-                sampled_vals = {}
+        from src.offline_aliases import get_source_aliases
 
+        sampled_vals: dict[str, list[str]] = {}
+        if dialect.lower() != "mongodb" and schema.tables:
+            target_tbl = pick_table_for_question(question, schema)
+            sampled_vals = _get_cached_samples(
+                source_name=source_name,
+                table=target_tbl,
+                dialect=dialect,
+                exec_fn=exec_fn,
+                check_fn=check_fn,
+            )
+
+        user_aliases = get_source_aliases(source_id) if source_id else {}
         parsed = parse_question_to_sql(
             question,
             schema,
             dialect=dialect,
             max_rows=settings.max_rows,
             sample_values=sampled_vals,
+            aliases=user_aliases or None,
         )
         offline_confidence = parsed.get("confidence")
         offline_warning = parsed.get("warning")
         ignored_tokens = parsed.get("ignored_tokens") or []
         semantic_backend = parsed.get("semantic_backend")
+        offline_receipt = parsed.get("receipt")
         kind = parsed.get("kind")
         if kind == "schema_info":
             sql = None
             rows = parsed.get("rows")
             explanation = parsed.get("explanation")
             report = GuardrailReport(passed=True, checks_run=["metadata_only"])
+        elif kind == "clarification":
+            sql = None
+            rows = None
+            explanation = parsed.get("explanation")
+            report = GuardrailReport(passed=True, checks_run=["offline_ambiguity_check"])
         elif kind == "unsupported":
             sql = None
             rows = None
@@ -341,4 +391,5 @@ def ask_sql_source(
         offline_warning=offline_warning,
         ignored_tokens=ignored_tokens,
         semantic_backend=semantic_backend,
+        offline_receipt=offline_receipt,
     )

@@ -31,12 +31,32 @@ SYNONYMS: dict[str, tuple[str, ...]] = {
     "stock": ("inventory", "qty", "quantity", "available", "on_hand", "supply"),
     "brand": ("manufacturer", "maker", "vendor", "supplier", "label", "company"),
     "category": ("cat", "type", "group", "department", "segment", "class", "kind", "section"),
-    "customer": ("client", "buyer", "user", "account", "member", "shopper"),
-    "product": ("item", "sku", "goods", "merchandise", "listing"),
+    "customer": ("client", "buyer", "user", "users", "account", "member", "shopper"),
+    "product": ("item", "items", "sku", "goods", "merchandise", "listing"),
     "color": ("colour", "shade", "hue", "tint"),
     "date": ("time", "timestamp", "created", "updated", "day", "month", "year", "period", "when"),
     "status": ("state", "availability", "condition", "stage"),
     "name": ("title", "label", "product_name", "item_name"),
+    "gender": ("sex", "male", "males", "female", "females", "men", "man", "women", "woman", "boy", "boys", "girl", "girls"),
+    "city": ("town", "location", "place", "metro"),
+    "country": ("nation", "region", "territory", "locale"),
+    "salary": ("pay", "wage", "compensation", "income", "ctc"),
+    "age": ("old", "years", "birthdate", "dob"),
+    "department": ("dept", "team", "division", "unit"),
+    "rating": ("score", "stars", "review", "rank"),
+    "email": ("mail", "e-mail", "email_address"),
+    "order": ("purchase", "transaction", "invoice", "booking"),
+}
+
+# Common natural-language aliases for categorical values (maps user word -> canonical value token)
+VALUE_ALIASES: dict[str, tuple[str, ...]] = {
+    "female": ("female", "females", "woman", "women", "girl", "girls", "lady", "ladies", "f"),
+    "male": ("male", "males", "man", "men", "boy", "boys", "guy", "guys", "gentleman", "m"),
+    "active": ("active", "enabled", "open", "live"),
+    "inactive": ("inactive", "disabled", "closed", "paused"),
+    "pending": ("pending", "waiting", "queued", "processing"),
+    "completed": ("completed", "complete", "done", "finished", "fulfilled", "delivered"),
+    "cancelled": ("cancelled", "canceled", "aborted", "void"),
 }
 
 # Canonical intent exemplars for semantic matching
@@ -333,3 +353,98 @@ def fuzzy_match_token_to_column(token: str, col_names: list[str], cutoff: float 
             best_sim = sim
             best_col = cn
     return best_col if best_sim >= cutoff else None
+
+
+_EMB_CACHE_LOCK = threading.Lock()
+_EMB_VEC_CACHE: dict[tuple[str, ...], np.ndarray] = {}
+
+
+def _embed_normalized(texts: list[str], allow_download: bool = False) -> np.ndarray | None:
+    """Return L2-normalized local ONNX embeddings (cached), or None if fastembed unavailable."""
+    if not texts:
+        return None
+    key = tuple(texts)
+    with _EMB_CACHE_LOCK:
+        cached = _EMB_VEC_CACHE.get(key)
+    if cached is not None:
+        return cached
+    emb = _try_load_fastembed(allow_download=allow_download)
+    if emb is None:
+        return None
+    try:
+        mat = np.array(list(emb.embed(texts)), dtype=np.float32)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        mat = mat / norms
+        with _EMB_CACHE_LOCK:
+            if len(_EMB_VEC_CACHE) > 128:
+                _EMB_VEC_CACHE.clear()
+            _EMB_VEC_CACHE[key] = mat
+        return mat
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def match_column_semantic(
+    phrase: str,
+    col_names: list[str],
+    *,
+    min_score: float = 0.66,
+    min_margin: float = 0.06,
+    allow_download: bool = False,
+) -> tuple[str | None, float]:
+    """Match a natural-language phrase to a column name using local ONNX embeddings.
+
+    Enforces both a minimum similarity and a margin over the runner-up so unrelated
+    terms (e.g. 'margin' or 'salary') do not force a false column hit.
+    """
+    p = _norm_text(phrase)
+    if len(p) < 3 or not col_names:
+        return None, 0.0
+    cand_labels = [_norm_text(c) for c in col_names]
+    qv = _embed_normalized([p], allow_download=allow_download)
+    cv = _embed_normalized(cand_labels, allow_download=allow_download)
+    if qv is None or cv is None:
+        return None, 0.0
+    scores = (cv @ qv[0]).tolist()
+    ranked = sorted(enumerate(scores), key=lambda pair: pair[1], reverse=True)
+    best_idx, best_score = ranked[0]
+    runner_up = ranked[1][1] if len(ranked) > 1 else 0.0
+    # When only 1 candidate exists there is no runner-up margin, so require stricter similarity.
+    eff_min = max(min_score, 0.78) if len(ranked) == 1 else min_score
+    if best_score >= eff_min and (len(ranked) == 1 or (best_score - runner_up) >= min_margin):
+        return col_names[best_idx], round(float(best_score), 3)
+    return None, round(float(best_score), 3)
+
+
+def match_value_semantic(
+    phrase: str,
+    values: list[str],
+    *,
+    min_score: float = 0.74,
+    min_margin: float = 0.05,
+    allow_download: bool = False,
+) -> tuple[str | None, float]:
+    """Match a user word/phrase to a sampled categorical value via aliases or local ONNX."""
+    p = _norm_text(phrase)
+    if len(p) < 2 or not values:
+        return None, 0.0
+    # 1. Exact alias check (e.g. "women" -> "Female", "men" -> "Male")
+    for canon, aliases in VALUE_ALIASES.items():
+        if p in aliases:
+            for v in values:
+                if _norm_text(v) == canon:
+                    return v, 0.96
+    # 2. Local ONNX embedding similarity
+    val_labels = [_norm_text(v) for v in values]
+    qv = _embed_normalized([p], allow_download=allow_download)
+    vv = _embed_normalized(val_labels, allow_download=allow_download)
+    if qv is None or vv is None:
+        return None, 0.0
+    scores = (vv @ qv[0]).tolist()
+    ranked = sorted(enumerate(scores), key=lambda pair: pair[1], reverse=True)
+    best_idx, best_score = ranked[0]
+    runner_up = ranked[1][1] if len(ranked) > 1 else 0.0
+    if best_score >= min_score and (len(ranked) == 1 or (best_score - runner_up) >= min_margin):
+        return values[best_idx], round(float(best_score), 3)
+    return None, round(float(best_score), 3)
