@@ -142,6 +142,7 @@ def test_end_to_end_offline_api_on_csv_all_patterns(isolated_datasets):
             ("count of products by brand", lambda d: len(d["rows"]) == 3),
             ("price between 30 and 150", lambda d: len(d["rows"]) == 2),
             ("why did competitors launch earlier?", lambda d: d["rows"] is None and d["sql"] is None and "Offline Only" in d["explanation"]),
+            ("how many total rows are there", lambda d: d["rows"] == [{"row_count": 5}]),
         ]
         for q, check in cases:
             res = client.post(
@@ -154,3 +155,229 @@ def test_end_to_end_offline_api_on_csv_all_patterns(isolated_datasets):
             assert check(body), f"Check failed for: {q} -> rows={body['rows']} sql={body['sql']} expl={body['explanation']}"
     finally:
         client.delete(f"/api/datasets/{ds_id}")
+
+
+def test_total_rows_phrases_use_count_not_sum():
+    from src.schema import Column, SchemaContext, Table
+    mysql_schema = SchemaContext(
+        tables=(
+            Table(
+                project="db_test",
+                dataset="",
+                name="user_details",
+                columns=(
+                    Column("user_id", "INT"),
+                    Column("username", "VARCHAR"),
+                    Column("status", "INT"),
+                ),
+            ),
+        )
+    )
+    for q in ("how many total rows are there", "total rows", "total number of records"):
+        res = parse_question_to_sql(q, mysql_schema, dialect="mysql")
+        assert res["kind"] == "aggregate", f"Failed for {q}: {res}"
+        assert "COUNT(*)" in res["sql"]
+        assert "SUM(" not in res["sql"]
+
+    by_status = parse_question_to_sql("total rows by status", mysql_schema, dialect="mysql")
+    assert by_status["kind"] == "aggregate"
+    assert "COUNT(*)" in by_status["sql"]
+    assert "GROUP BY" in by_status["sql"]
+
+    mongo_res = parse_question_to_sql("how many total documents", mysql_schema, dialect="mongodb")
+    assert mongo_res["kind"] == "aggregate"
+    assert '"$sum": 1' in mongo_res["sql"]
+
+
+def test_auto_mode_uses_llm_for_unrestricted_mysql_source(monkeypatch):
+    from types import SimpleNamespace
+    from src import api_frontend
+    from src.config import get_settings
+    from src.schema import Column, SchemaContext, Table
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "datapilot_source_providers", {})
+    monkeypatch.setattr(settings, "google_api_key", "fake-test-key")
+    monkeypatch.setattr(api_frontend, "get_connection", lambda cid: {"conn_id": cid, "db_type": "mysql", "name": "sample"})
+    schema = SchemaContext(
+        tables=(
+            Table(
+                project="db_test",
+                dataset="",
+                name="user_details",
+                columns=(Column("user_id", "INT"), Column("username", "VARCHAR")),
+            ),
+        )
+    )
+    monkeypatch.setattr(api_frontend, "connection_schema_context", lambda cid: (schema, "mysql"))
+    monkeypatch.setattr(api_frontend, "execute_db_sql", lambda cid, sql, max_rows=500: [{"row_count": 42}])
+
+    calls = []
+
+    class FakeLLM:
+        def invoke(self, msgs):
+            calls.append(msgs)
+            if len(calls) == 1:
+                return SimpleNamespace(text="SELECT COUNT(*) AS row_count FROM user_details LIMIT 1")
+            return SimpleNamespace(text="There are 42 total rows in user_details.")
+
+    import src.graph as graph_mod
+    monkeypatch.setattr(graph_mod, "_build_llm", lambda s: FakeLLM())
+
+    res = client.post(
+        "/api/ask",
+        json={"question": "how many total rows are there", "ai_mode": "auto", "source_type": "database", "source_id": "db_test"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert len(calls) == 2
+    assert body["route_taken"] == "db_mysql (llm)"
+    assert body["rows"] == [{"row_count": 42}]
+
+    # Explicit opt-out in DATAPILOT_SOURCE_PROVIDERS forces offline fallback with clear reason
+    monkeypatch.setattr(settings, "datapilot_source_providers", {"db_test": []})
+    res_off = client.post(
+        "/api/ask",
+        json={"question": "how many total rows are there", "ai_mode": "auto", "source_type": "database", "source_id": "db_test"},
+    )
+    assert res_off.status_code == 200
+    off_body = res_off.json()
+    assert off_body["route_taken"] == "db_mysql (offline)"
+    assert off_body["rows"] == [{"row_count": 42}]
+    sqlgen = next(s for s in off_body["stages"] if s["id"] == "sqlgen")
+    assert sqlgen["status"] == "fallback"
+    assert "DATAPILOT_SOURCE_PROVIDERS" in sqlgen["detail"]
+
+
+def test_schema_metadata_questions_bypass_system_catalogs(monkeypatch):
+    from src import api_frontend
+    from src.config import get_settings
+    from src.schema import Column, SchemaContext, Table
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "datapilot_source_providers", {})
+    monkeypatch.setattr(settings, "google_api_key", "fake-test-key")
+    monkeypatch.setattr(api_frontend, "get_connection", lambda cid: {"conn_id": cid, "db_type": "mysql", "name": "sample"})
+    schema = SchemaContext(
+        tables=(
+            Table(
+                project="db_test",
+                dataset="",
+                name="user_details",
+                columns=(
+                    Column("user_id", "INT"),
+                    Column("username", "VARCHAR"),
+                    Column("first_name", "VARCHAR"),
+                    Column("last_name", "VARCHAR"),
+                    Column("gender", "VARCHAR"),
+                    Column("password", "VARCHAR"),
+                    Column("status", "INT"),
+                ),
+            ),
+        )
+    )
+    monkeypatch.setattr(api_frontend, "connection_schema_context", lambda cid: (schema, "mysql"))
+    import src.graph as graph_mod
+    monkeypatch.setattr(graph_mod, "_build_llm", lambda s: (_ for _ in ()).throw(AssertionError("LLM must not be called for pure metadata")))
+
+    for mode in ("auto", "offline"):
+        for q in ("how many total columns are there?", "column count", "list columns", "how many tables are there?"):
+            res = client.post(
+                "/api/ask",
+                json={"question": q, "ai_mode": mode, "source_type": "database", "source_id": "db_test"},
+            )
+            assert res.status_code == 200, f"HTTP failed for ({mode}) {q}"
+            body = res.json()
+            assert body["guardrails"]["passed"] is True
+            assert body["sql"] is None
+            assert body["route_taken"] == "db_mysql (metadata)"
+            if "tables" in q:
+                assert body["rows"] == [{"position": 1, "table_name": "user_details", "column_count": 7}]
+            else:
+                assert len(body["rows"]) == 7
+                assert "7 columns" in body["explanation"]
+
+    # Ensure data queries like "show even columns" are NOT hijacked as metadata
+    from src.offline_analyst import answer_schema_metadata
+    assert answer_schema_metadata("please give me even columns", schema, dialect="mysql") is None
+    assert answer_schema_metadata("show columns where status = 1", schema, dialect="mysql") is None
+
+
+def test_distinct_data_types_metadata_and_real_data_type_column(monkeypatch):
+    from types import SimpleNamespace
+    from src import api_frontend
+    from src.config import get_settings
+    from src.offline_analyst import answer_schema_metadata
+    from src.schema import Column, SchemaContext, Table
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "datapilot_source_providers", {})
+    monkeypatch.setattr(settings, "google_api_key", "fake-test-key")
+    monkeypatch.setattr(api_frontend, "get_connection", lambda cid: {"conn_id": cid, "db_type": "mysql", "name": "sample"})
+    user_schema = SchemaContext(
+        tables=(
+            Table(
+                project="db_test",
+                dataset="",
+                name="user_details",
+                columns=(
+                    Column("user_id", "INTEGER"),
+                    Column("username", "VARCHAR(255)"),
+                    Column("first_name", "VARCHAR(50)"),
+                    Column("last_name", "VARCHAR(50)"),
+                    Column("gender", "VARCHAR(10)"),
+                    Column("password", "VARCHAR(50)"),
+                    Column("status", "TINYINT"),
+                ),
+            ),
+        )
+    )
+    monkeypatch.setattr(api_frontend, "connection_schema_context", lambda cid: (user_schema, "mysql"))
+    import src.graph as graph_mod
+    monkeypatch.setattr(graph_mod, "_build_llm", lambda s: (_ for _ in ()).throw(AssertionError("LLM must not be called for data-type metadata")))
+
+    for mode in ("auto", "offline"):
+        for q in (
+            "how many type of data types are there in DATA_TYPE column",
+            "total number data type in DATA_TYPE column",
+            "how many distinct data types are there?",
+        ):
+            res = client.post(
+                "/api/ask",
+                json={"question": q, "ai_mode": mode, "source_type": "database", "source_id": "db_test"},
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["guardrails"]["passed"] is True
+            assert body["sql"] is None
+            assert body["route_taken"] == "db_mysql (metadata)"
+            assert len(body["rows"]) == 3
+            assert "3 distinct base data type(s)" in body["explanation"]
+            assert "5 distinct full type definition(s)" in body["explanation"]
+
+    # If a table genuinely HAS a column named `data_type`, do NOT hijack it as metadata
+    real_dt_schema = SchemaContext(
+        tables=(Table("db_real", "", "events", (Column("id", "INT"), Column("data_type", "VARCHAR"))),)
+    )
+    assert answer_schema_metadata("how many distinct data types", real_dt_schema, dialect="mysql") is None
+
+    # If the LLM responds UNAVAILABLE for a truly missing column, stop cleanly with 1 call (no retries/hallucination)
+    calls = []
+
+    class UnavailableLLM:
+        def invoke(self, msgs):
+            calls.append(msgs)
+            return SimpleNamespace(text="UNAVAILABLE: Column 'salary' does not exist in user_details.")
+
+    monkeypatch.setattr(graph_mod, "_build_llm", lambda s: UnavailableLLM())
+    res_miss = client.post(
+        "/api/ask",
+        json={"question": "what is the average salary?", "ai_mode": "auto", "source_type": "database", "source_id": "db_test"},
+    )
+    assert res_miss.status_code == 200
+    miss_body = res_miss.json()
+    assert len(calls) == 1
+    assert miss_body["sql"] is None
+    assert miss_body["rows"] is None
+    assert miss_body["guardrails"]["passed"] is True
+    assert "salary" in miss_body["explanation"].lower()

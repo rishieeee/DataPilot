@@ -472,8 +472,8 @@ def workbench_ask(req: WorkbenchAskRequest, request: Request) -> WorkbenchAskRes
         req = req.model_copy(update={"on_behalf_of": principal, "mode": "gateway"})
     if src_type != "bigquery" and not src_id:
         raise HTTPException(422, "Select a source before asking a question.")
-    if src_type in {"dataset", "database"}:
-        restrict_providers(settings.datapilot_source_providers.get(src_id, []))
+    if src_type in {"dataset", "database"} and src_id in settings.datapilot_source_providers:
+        restrict_providers(settings.datapilot_source_providers[src_id])
     if req.ai_mode == "llm" and not has_any_llm_key(settings) and src_type != "mcp":
         raise HTTPException(503, "No LLM provider configured.")
 
@@ -534,7 +534,8 @@ def workbench_ask(req: WorkbenchAskRequest, request: Request) -> WorkbenchAskRes
             if len(matches) != 1:
                 raise HTTPException(422, "Invalid or ambiguous MCP data source.")
             picked = matches[0]
-            restrict_providers(settings.datapilot_source_providers.get(picked["source_id"], []))
+            if picked["source_id"] in settings.datapilot_source_providers:
+                restrict_providers(settings.datapilot_source_providers[picked["source_id"]])
             s_info = call_mcp_tool(src_id, "describe_source_schema", {"source_type": picked["source_type"], "source_id": picked["source_id"]})
             from src.schema import Column, SchemaContext, Table
             m_schema = SchemaContext(

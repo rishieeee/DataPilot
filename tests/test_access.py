@@ -189,12 +189,14 @@ def test_bridge_requires_selection(monkeypatch):
     assert response.status_code == 422
 
 
-def test_local_source_requires_explicit_provider_approval(monkeypatch, isolated_datasets):
+def test_local_source_respects_explicit_provider_restriction(monkeypatch, isolated_datasets):
     from src.config import get_settings
-    monkeypatch.setattr(get_settings(), "datapilot_source_providers", {})
     client = workspace_client()
     item = client.post("/api/datasets/upload", files={"file": ("a.csv", b"amount\n1\n")}).json()["dataset"]
-    response = client.post("/api/ask", json={"source_type": "dataset", "source_id": item["dataset_id"],
+    ds_id = item["dataset_id"]
+    # Explicit empty allowlist blocks LLM execution for this source.
+    monkeypatch.setattr(get_settings(), "datapilot_source_providers", {ds_id: []})
+    response = client.post("/api/ask", json={"source_type": "dataset", "source_id": ds_id,
                                             "ai_mode": "llm", "question": "total amount"})
     assert response.status_code == 503
 

@@ -668,13 +668,18 @@ export default function AskInsightsView({
                 </button>
               )}
             </div>
+            {result.stages?.find((s) => s.id === "sqlgen" && s.status === "fallback")?.detail && (
+              <div className="px-3 py-2 bg-ochreWash/70 border border-ochre/35 rounded-sm text-[12px] text-ochre font-mono">
+                Fallback reason: {result.stages.find((s) => s.id === "sqlgen" && s.status === "fallback").detail}
+              </div>
+            )}
             {result.offline_warning && (
               <div className="px-3 py-2 bg-ochreWash/70 border border-ochre/35 rounded-sm text-[12px] text-ochre font-mono">
                 {result.offline_warning}
               </div>
             )}
             <p className="text-[15px] leading-relaxed text-ink">
-              {result.explanation || "Query completed."}
+              {result.explanation || (result.error_detail ? "Query did not execute due to the error above." : "Query completed.")}
             </p>
             {showSql && result.sql && (
               <div className="pt-2">

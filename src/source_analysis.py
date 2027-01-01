@@ -8,9 +8,19 @@ from pydantic import BaseModel, Field
 
 from src.cache.session_store import SessionStore
 from src.config import get_settings
-from src.llm_fallback import AllProvidersExhaustedError, get_last_used_model, has_any_llm_key
+from src.llm_fallback import (
+    AllProvidersExhaustedError,
+    get_last_used_model,
+    has_any_llm_key,
+    is_provider_list_empty,
+)
 from src.models import AuditEnvelope, GuardrailReport, build_audit_envelope
-from src.offline_analyst import explain_rows_offline, parse_question_to_sql, sample_categorical_values
+from src.offline_analyst import (
+    answer_schema_metadata,
+    explain_rows_offline,
+    parse_question_to_sql,
+    sample_categorical_values,
+)
 from src.schema import SchemaContext
 
 log = logging.getLogger(__name__)
@@ -62,11 +72,64 @@ def ask_sql_source(
 ) -> WorkbenchAskResponse:
     """Shared Q&A runner for uploaded files, connected SQL DBs, and offline BigQuery."""
     settings = get_settings()
+
+    # Pure schema metadata questions (column/table counts, listing columns/tables)
+    # are answered directly from the introspected schema so neither Auto nor Offline
+    # mode tries to query blocked system catalogs (information_schema, sqlite_master, etc.).
+    meta = answer_schema_metadata(question, schema, dialect=dialect)
+    if meta is not None:
+        report = GuardrailReport(passed=True, checks_run=["metadata_only"])
+        envelope = build_audit_envelope(
+            {
+                "route_taken": f"{route_label}_metadata",
+                "explanation": meta["explanation"],
+                "sql": None,
+                "model_version": "schema-metadata",
+            },
+            started_at=started_at,
+        )
+        if session_id:
+            try:
+                store = SessionStore()
+                try:
+                    store.append_turn(session_id, question, route_taken=route_label)
+                finally:
+                    store.close()
+            except Exception:
+                log.warning("Failed to record analysis turn.")
+        stages = [
+            PipelineStage(id="schema", label="Schema", status="passed", detail=f"{len(schema.tables)} table(s)"),
+            PipelineStage(id="sqlgen", label="Schema Metadata", status="passed", detail=source_name),
+            PipelineStage(id="guard", label="AST Guardrails", status="passed", detail="1 check (metadata only)"),
+            PipelineStage(id="execute", label=dialect.upper(), status="skipped", detail="Answered from schema metadata"),
+            PipelineStage(id="explain", label="Summary", status="passed"),
+        ]
+        return WorkbenchAskResponse(
+            question=question,
+            mode="metadata",
+            route_taken=f"{route_label} (metadata)",
+            sql=None,
+            rows=meta["rows"],
+            row_count=len(meta["rows"]),
+            explanation=meta["explanation"],
+            guardrails=report,
+            retries_used=0,
+            audit=envelope,
+            stages=stages,
+            offline_confidence=meta.get("confidence"),
+        )
+
     use_llm = ai_mode != "offline" and has_any_llm_key(settings)
     if ai_mode == "llm" and not use_llm:
         raise AllProvidersExhaustedError("No LLM provider configured.")
     used_offline = not use_llm
     fallback_note: str | None = None
+    if ai_mode != "offline" and not use_llm:
+        fallback_note = (
+            "No LLM provider permitted for this source (DATAPILOT_SOURCE_PROVIDERS) — used offline mode."
+            if is_provider_list_empty()
+            else "No LLM API key configured — used offline mode."
+        )
 
     sql = ""
     rows: list[dict[str, Any]] | None = None
@@ -103,7 +166,11 @@ def ask_sql_source(
                 )
                 sys_prompt = (
                     f"Translate this plain-English analytics question into a single {dialect} SELECT statement.\n"
-                    f"Rules:\n- Output ONLY SQL, no markdown fences.\n- Use only tables/columns below.\n- {limit_rule}\n\n"
+                    f"Rules:\n- Output ONLY SQL, no markdown fences.\n"
+                    f"- Use only tables/columns below, using unqualified table names exactly as listed (do NOT prefix with a database or schema name).\n"
+                    f"- Never query system catalogs such as information_schema, pg_catalog, sys, sqlite_master, or PRAGMA.\n"
+                    f"- If the requested column or metric does NOT exist in the schema below, do NOT invent a column name and do NOT substitute an unrelated query like SELECT COUNT(*). Instead, reply ONLY with: UNAVAILABLE: <short reason listing the valid columns>.\n"
+                    f"- {limit_rule}\n\n"
                     f"Schema:\n{schema_txt}"
                 )
             feedback: str | None = None
@@ -112,12 +179,31 @@ def ask_sql_source(
                 if feedback:
                     msgs.append(("human", f"Previous SQL rejected:\n{feedback}\nFix it."))
                 sql = _strip_sql_fences(llm.invoke(msgs).text)
+                if sql.strip().upper().startswith("UNAVAILABLE:"):
+                    reason = sql.strip()[len("UNAVAILABLE:"):].strip()
+                    available = "; ".join(
+                        f"{t.name} ({', '.join(c.name for c in t.columns)})"
+                        for t in schema.tables[:5]
+                    )
+                    explanation = reason or f"The requested field is not available in this schema. Available: {available}."
+                    sql = None
+                    rows = None
+                    report = GuardrailReport(passed=True, checks_run=["schema_availability"])
+                    break
                 report = check_fn(sql)
                 if not report.passed:
                     feedback = "\n".join(report.violations)
                     if attempt < settings.max_retries:
                         retries_used += 1
                         continue
+                    if any("unknown column" in v.lower() for v in report.violations):
+                        available = "; ".join(
+                            f"{t.name}: {', '.join(c.name for c in t.columns)}"
+                            for t in schema.tables[:5]
+                        )
+                        report = report.model_copy(
+                            update={"violations": [*report.violations, f"Available columns -> {available}"]}
+                        )
                     break
                 try:
                     rows = exec_fn(sql)
@@ -179,6 +265,11 @@ def ask_sql_source(
             sql = None
             rows = None
             explanation = parsed.get("explanation")
+            if fallback_note and explanation:
+                explanation = explanation.replace(
+                    "Offline Only (No LLM) couldn't confidently map",
+                    "Auto mode fell back to offline, which couldn't confidently map",
+                )
             report = GuardrailReport(passed=True, checks_run=["offline_intent_check"])
         else:
             sql = parsed["sql"]

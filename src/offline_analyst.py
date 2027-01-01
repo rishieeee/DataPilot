@@ -569,6 +569,161 @@ def _unsupported_response(table: Table, question: str, backend: str = "tfidf_num
     }
 
 
+def answer_schema_metadata(
+    question: str,
+    schema: SchemaContext,
+    dialect: str = "sqlite",
+) -> dict[str, Any] | None:
+    """Answer pure schema-metadata questions directly from introspected SchemaContext.
+
+    Avoids querying forbidden system catalogs (information_schema, sqlite_master,
+    sys.columns, pg_catalog) and works identically across SQL, MongoDB, and Auto/Offline modes.
+    """
+    if not schema.tables:
+        return None
+    q_lower = question.lower().strip().rstrip("?!.")
+
+    # Never intercept actual data-selection questions like "show even columns"
+    if re.search(r"\b(even|odd|alternate|every other)\s+(?:columns?|cols?|fields?)\b", q_lower):
+        return None
+
+    # 1. Table count / list tables ("how many tables are there", "list tables", "show tables")
+    if re.search(
+        r"\b(?:how many|count(?:\s+of)?|total(?:\s+number\s+of)?|number\s+of)\s+(?:total\s+)?(?:tables?|collections?)\b"
+        r"|^(?:what|which|list|show|get|display|all)\s+(?:are\s+)?(?:the\s+)?(?:available\s+)?(?:tables?|collections?)(?:\s+(?:are\s+there|exist|names?))?$",
+        q_lower,
+    ):
+        meta_rows = [
+            {"position": idx, "table_name": t.name, "column_count": len(t.columns)}
+            for idx, t in enumerate(schema.tables, start=1)
+        ]
+        names = ", ".join(t.name for t in schema.tables[:20])
+        kind_word = "collection" if dialect == "mongodb" else "table"
+        plural = f"{kind_word}s" if len(schema.tables) != 1 else kind_word
+        return {
+            "sql": None,
+            "table": schema.tables[0].name,
+            "kind": "schema_info",
+            "rows": meta_rows,
+            "confidence": 0.98,
+            "warning": None,
+            "ignored_tokens": [],
+            "explanation": f"This source has {len(schema.tables)} {plural}: {names}.",
+        }
+
+    # 1b. Distinct column data types (e.g. "how many data types", "types in DATA_TYPE column")
+    # Skip if the table actually has a real data column named `data_type`.
+    has_real_dt_col = any(
+        c.name.casefold() in ("data_type", "datatype", "column_type")
+        for t in schema.tables
+        for c in t.columns
+    )
+    if not has_real_dt_col and re.search(
+        r"\b(?:data[\s_]?types?|column\s+types?|field\s+types?)\b",
+        q_lower,
+    ):
+        table = _pick_table(question, schema)
+        cols = table.columns
+        base_groups: dict[str, list[str]] = {}
+        exact_types: list[str] = []
+        for c in cols:
+            full_t = str(c.type or "TEXT").strip().upper()
+            if full_t not in exact_types:
+                exact_types.append(full_t)
+            base_t = full_t.split("(", 1)[0].strip()
+            base_groups.setdefault(base_t, []).append(f"{c.name} ({full_t})")
+        meta_rows = [
+            {
+                "data_type": base_t,
+                "column_count": len(items),
+                "columns": ", ".join(items),
+            }
+            for base_t, items in base_groups.items()
+        ]
+        summary_list = ", ".join(f"{bt} ({len(items)})" for bt, items in base_groups.items())
+        note_dt = (
+            " (Note: 'DATA_TYPE' is not an actual column in the table; this comes from its schema metadata.)"
+            if re.search(r"\bdata[\s_]?type\s+column\b", q_lower)
+            else ""
+        )
+        return {
+            "sql": None,
+            "table": table.name,
+            "kind": "schema_info",
+            "rows": meta_rows,
+            "confidence": 0.98,
+            "warning": None,
+            "ignored_tokens": [],
+            "explanation": (
+                f"Table '{table.name}' has {len(base_groups)} distinct base data type(s): {summary_list} "
+                f"— and {len(exact_types)} distinct full type definition(s) including lengths: {', '.join(exact_types)}."
+                f"{note_dt}"
+            ),
+        }
+
+    # 2. Column/field count ("how many total columns are there", "column count", "number of fields")
+    if re.search(
+        r"\b(?:how many|count(?:\s+of)?|total(?:\s+number\s+of)?|number\s+of)\s+(?:total\s+)?(?:columns?|cols?|fields?|attributes?)\b"
+        r"|^(?:column|col|field)\s+count$",
+        q_lower,
+    ):
+        table = _pick_table(question, schema)
+        cols = table.columns
+        col_word = "field" if dialect == "mongodb" else "column"
+        plural = f"{col_word}s" if len(cols) != 1 else col_word
+        meta_rows = [
+            {"position": idx, "column_name": c.name, "data_type": c.type, "nullable": c.mode != "REQUIRED"}
+            for idx, c in enumerate(cols, start=1)
+        ]
+        label = "Collection" if dialect == "mongodb" else "Table"
+        return {
+            "sql": None,
+            "table": table.name,
+            "kind": "schema_info",
+            "rows": meta_rows,
+            "confidence": 0.98,
+            "warning": None,
+            "ignored_tokens": [],
+            "explanation": (
+                f"{label} '{table.name}' has {len(cols)} {plural}: "
+                + ", ".join(c.name for c in cols)
+                + "."
+            ),
+        }
+
+    # 3. Column/field names or schema description ("list columns", "what are the column names", "describe")
+    if re.search(
+        r"\b(?:what|which|list|show|get|describe|display|give\s+me|all)\s+(?:are\s+)?(?:the\s+)?(?:columns?|cols?|fields?|schema)(?:\s+names?)?\b",
+        q_lower,
+    ) or q_lower in ("columns", "column names", "col names", "schema", "describe", "fields", "field names"):
+        # Avoid intercepting data queries that mention a filter/aggregation alongside "columns"
+        if re.search(r"\b(where|group\s+by|order\s+by|having|sum|avg|average|min|max)\b", q_lower):
+            return None
+        table = _pick_table(question, schema)
+        cols = table.columns
+        if dialect == "mongodb":
+            meta_rows = [{"position": i, "column_name": c.name, "data_type": c.type} for i, c in enumerate(cols, start=1)]
+            expl = f"Collection '{table.name}' has {len(cols)} sampled fields: " + ", ".join(c.name for c in cols) + "."
+        else:
+            meta_rows = [
+                {"position": idx, "column_name": c.name, "data_type": c.type, "nullable": c.mode != "REQUIRED"}
+                for idx, c in enumerate(cols, start=1)
+            ]
+            expl = f"Table '{table.name}' has {len(cols)} columns: " + ", ".join(c.name for c in cols) + "."
+        return {
+            "sql": None,
+            "table": table.name,
+            "kind": "schema_info",
+            "rows": meta_rows,
+            "confidence": 0.98,
+            "warning": None,
+            "ignored_tokens": [],
+            "explanation": expl,
+        }
+
+    return None
+
+
 def parse_question_to_sql(
     question: str,
     schema: SchemaContext,
@@ -663,21 +818,10 @@ def parse_question_to_sql(
             "note": f"Filtered to {'odd' if is_odd else 'even'}-numbered rows (1-indexed) from {table.name}.",
         })
 
-    # 3. Schema / Column names
-    if re.search(r"\b(what|list|show|get|describe|all)\s+(?:are\s+)?(?:the\s+)?(columns?|cols?|fields?|schema)\b", q_lower) or q_lower in (
-        "columns", "column names", "schema", "describe", "fields"
-    ):
-        meta_rows = [
-            {"position": idx, "column_name": c.name, "data_type": c.type, "nullable": c.mode != "REQUIRED"}
-            for idx, c in enumerate(cols, start=1)
-        ]
-        return _finish({
-            "sql": None,
-            "table": table.name,
-            "kind": "schema_info",
-            "rows": meta_rows,
-            "explanation": f"Table '{table.name}' has {len(cols)} columns: " + ", ".join(c.name for c in cols) + ".",
-        })
+    # 3. Schema / Column / Table metadata (single shared helper)
+    meta = answer_schema_metadata(question, schema, dialect=dialect)
+    if meta is not None:
+        return _finish(meta)
 
     # 4. Null / Missing values
     if re.search(r"\b(null|missing|empty|blank)\s*(values?|cells?|counts?|check)?\b", q_lower):
@@ -808,12 +952,21 @@ def parse_question_to_sql(
             consumed.update(_tokens(hm.group(0)))
 
     # 10. Detect requested aggregation functions (supports multi-metric!)
+    # Treat phrases like "total rows" / "how many total records" as COUNT, not SUM.
+    q_for_sum = re.sub(
+        r"\b(?:total|sum\s+of)\s+(?:number\s+of\s+)?(?:rows?|records?|entries|items|documents?|docs?|lines?|tuples?)\b",
+        "count_rows",
+        q_lower,
+    )
     agg_fns: list[str] = []
     if re.search(r"\b(count|how many|number of)\s+(?:distinct|unique)\b", q_lower):
         agg_fns.append("COUNT_DISTINCT")
-    elif re.search(r"\b(count|how many|number of|breakdown|distribution|frequency)\b", q_lower):
+    elif (
+        re.search(r"\b(count|how many|number of|breakdown|distribution|frequency)\b", q_lower)
+        or "count_rows" in q_for_sum
+    ):
         agg_fns.append("COUNT")
-    if re.search(r"\b(total|sum)\b", q_lower):
+    if re.search(r"\b(total|sum)\b", q_for_sum):
         agg_fns.append("SUM")
     if re.search(r"\b(average|avg|mean)\b", q_lower):
         agg_fns.append("AVG")
@@ -1030,9 +1183,9 @@ def parse_question_to_mongo_query(
         spec = {"collection": table.name, "filter": {}, "projection": proj, "limit": min(limit, 50)}
         return {"sql": json.dumps(spec, indent=2), "table": table.name, "kind": "column_subset", "confidence": 0.95}
 
-    if re.search(r"\b(what|list|show|get|describe)\s+(?:the\s+)?(columns?|fields?|schema)\b", q_lower):
-        meta_rows = [{"position": i, "column_name": c.name, "data_type": c.type} for i, c in enumerate(cols, start=1)]
-        return {"sql": None, "table": table.name, "kind": "schema_info", "rows": meta_rows, "explanation": f"Collection '{table.name}' has {len(cols)} sampled fields.", "confidence": 0.95}
+    meta = answer_schema_metadata(question, schema, dialect="mongodb")
+    if meta is not None:
+        return meta
 
     if re.search(r"\b(show|preview|sample|list|display|all rows|documents)\b", q_lower) and not re.search(
         r"\b(sum|total|avg|average|mean|count|how many|min|max|by\s+)\b", q_lower
@@ -1050,6 +1203,11 @@ def parse_question_to_mongo_query(
             group_col = dim
             break
 
+    q_for_sum = re.sub(
+        r"\b(?:total|sum\s+of)\s+(?:number\s+of\s+)?(?:rows?|records?|entries|items|documents?|docs?|lines?|tuples?)\b",
+        "count_rows",
+        q_lower,
+    )
     agg_op: str | None = None
     if re.search(r"\b(average|avg|mean)\b", q_lower):
         agg_op = "$avg"
@@ -1057,9 +1215,12 @@ def parse_question_to_mongo_query(
         agg_op = "$max"
     elif re.search(r"\b(min|minimum|lowest|smallest)\b", q_lower):
         agg_op = "$min"
-    elif re.search(r"\b(total|sum)\b", q_lower):
+    elif re.search(r"\b(total|sum)\b", q_for_sum):
         agg_op = "$sum"
-    elif re.search(r"\b(count|how many|number of|breakdown|distribution)\b", q_lower):
+    elif (
+        re.search(r"\b(count|how many|number of|breakdown|distribution)\b", q_lower)
+        or "count_rows" in q_for_sum
+    ):
         agg_op = "$count"
 
     if agg_op is None and not group_col:

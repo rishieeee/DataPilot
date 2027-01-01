@@ -186,6 +186,11 @@ def has_any_llm_key(settings: Any) -> bool:
     return any(bool(_resolve_api_key(PROVIDERS[p], settings)) for p in _resolve_order(settings))
 
 
+def is_provider_list_empty() -> bool:
+    budget = _budget.get()
+    return budget is not None and budget.permitted is not None and len(budget.permitted) == 0
+
+
 def get_provider_statuses(settings: Any) -> list[dict[str, Any]]:
     now = time.time()
     out: list[dict[str, Any]] = []
