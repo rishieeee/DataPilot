@@ -1,13 +1,14 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Toaster } from "sonner";
 import { api } from "./api/client.js";
 import LayoutShell from "./components/LayoutShell.jsx";
 import CommandPalette from "./components/CommandPalette.jsx";
-import AskInsightsView from "./workspaces/AskInsightsView.jsx";
-import DataSourcesView from "./workspaces/DataSourcesView.jsx";
-import SettingsView from "./workspaces/SettingsView.jsx";
-import GuideView from "./workspaces/GuideView.jsx";
+
+const AskInsightsView = lazy(() => import("./workspaces/AskInsightsView.jsx"));
+const DataSourcesView = lazy(() => import("./workspaces/DataSourcesView.jsx"));
+const SettingsView = lazy(() => import("./workspaces/SettingsView.jsx"));
+const GuideView = lazy(() => import("./workspaces/GuideView.jsx"));
 
 export default function App() {
   return <Workspace />;
@@ -93,39 +94,49 @@ function Workspace() {
             exit={{ opacity: 0, y: -4 }}
             transition={{ duration: 0.16, ease: "easeOut" }}
           >
-            {activeTab === "ask" && (
-              <AskInsightsView
-                key={selectedSource}
-                datasets={datasets}
-                databases={databases}
-                mcpServers={mcpServers}
-                selectedSource={selectedSource}
-                onSelectSource={setSelectedSource}
-                aiMode={aiMode}
-                onChangeAiMode={setAiMode}
-                onGoToSources={() => setActiveTab("sources")}
-              />
-            )}
-            {activeTab === "sources" && (
-              <DataSourcesView
-                datasets={datasets}
-                databases={databases}
-                mcpServers={mcpServers}
-                onRefreshAll={refreshAll}
-                onAskSource={handleAskSource}
-              />
-            )}
-            {activeTab === "settings" && (
-              <SettingsView
-                health={health}
-                config={config}
-                aiMode={aiMode}
-                onChangeAiMode={setAiMode}
-              />
-            )}
-            {activeTab === "guide" && (
-              <GuideView onNavigate={setActiveTab} />
-            )}
+            <Suspense
+              fallback={
+                <div className="p-8 font-mono text-[12px] text-mutedInk">
+                  Loading workspace...
+                </div>
+              }
+            >
+              {activeTab === "ask" && (
+                <AskInsightsView
+                  key={selectedSource}
+                  datasets={datasets}
+                  databases={databases}
+                  mcpServers={mcpServers}
+                  selectedSource={selectedSource}
+                  onSelectSource={setSelectedSource}
+                  aiMode={aiMode}
+                  onChangeAiMode={setAiMode}
+                  onGoToSources={() => setActiveTab("sources")}
+                />
+              )}
+              {activeTab === "sources" && (
+                <DataSourcesView
+                  datasets={datasets}
+                  databases={databases}
+                  mcpServers={mcpServers}
+                  onRefreshAll={refreshAll}
+                  onAskSource={handleAskSource}
+                />
+              )}
+              {activeTab === "settings" && (
+                <SettingsView
+                  health={health}
+                  config={config}
+                  aiMode={aiMode}
+                  onChangeAiMode={setAiMode}
+                  datasets={datasets}
+                  databases={databases}
+                />
+              )}
+              {activeTab === "guide" && (
+                <GuideView onNavigate={setActiveTab} />
+              )}
+            </Suspense>
           </motion.div>
         </AnimatePresence>
       </LayoutShell>

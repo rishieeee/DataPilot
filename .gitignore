@@ -39,6 +39,7 @@ data/user_datasets/
 data/db_connections.json
 data/mcp_connections.json
 data/offline_aliases.json
+data/pinned_insights.json
 secrets/
 data/local_models/
 frontend/dist/

@@ -69,4 +69,25 @@ export const api = {
     }),
   deleteMcpServer: (serverId) =>
     request(`/api/mcp/${encodeURIComponent(serverId)}`, { method: "DELETE" }),
+
+  // Offline Domain Aliases
+  getOfflineAliases: (sourceId) =>
+    request(`/api/offline/aliases/${encodeURIComponent(sourceId)}`),
+  saveOfflineAliases: (sourceId, aliases) =>
+    request(`/api/offline/aliases/${encodeURIComponent(sourceId)}`, {
+      method: "PUT",
+      body: JSON.stringify({ aliases }),
+    }),
+
+  // Saved / Pinned Insights Dashboard
+  getPins: (sourceId = "") => {
+    const qs = sourceId ? `?source_id=${encodeURIComponent(sourceId)}` : "";
+    return request(`/api/pins${qs}`);
+  },
+  createPin: (payload) =>
+    request("/api/pins", { method: "POST", body: JSON.stringify(payload) }),
+  runPin: (pinId) =>
+    request(`/api/pins/${encodeURIComponent(pinId)}/run`, { method: "POST" }),
+  deletePin: (pinId) =>
+    request(`/api/pins/${encodeURIComponent(pinId)}`, { method: "DELETE" }),
 };

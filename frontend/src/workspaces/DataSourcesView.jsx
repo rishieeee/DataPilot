@@ -67,7 +67,7 @@ export default function DataSourcesView({
   const [mcpName, setMcpName] = useState("Database MCP Server");
   const [mcpTransport, setMcpTransport] = useState("http");
   const [mcpUrl, setMcpUrl] = useState("");
-  const [mcpDialect, setMcpDialect] = useState("mongodb");
+  const [mcpDialect, setMcpDialect] = useState("mysql");
   const [mcpSqlArg, setMcpSqlArg] = useState("sql");
   const [mcpStatus, setMcpStatus] = useState(null);
   const [mcpLoading, setMcpLoading] = useState(false);

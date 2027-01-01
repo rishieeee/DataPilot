@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from typing import Any, Literal
@@ -31,6 +32,29 @@ log = logging.getLogger(__name__)
 _SAMPLE_CACHE_LOCK = threading.Lock()
 _SAMPLE_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, list[str]]]] = {}
 _SAMPLE_CACHE_TTL = 300.0
+
+
+_FOLLOW_UP_RE = re.compile(
+    r"^\s*(?:now\s+|also\s+|and\s+|then\s+|instead\s+|only\s+|just\s+|filter\s+|exclude\s+|except\s+|without\s+|limit\s+|top\s+\d+|sort\s+(?:that|it|them)|order\s+(?:that|it|them)|break\s+(?:that|it)\s+down|group\s+(?:that|it))",
+    re.IGNORECASE,
+)
+
+
+def _is_follow_up_question(question: str) -> bool:
+    return bool(_FOLLOW_UP_RE.match(question or ""))
+
+
+def _merge_follow_up(previous_question: str, follow_up: str) -> str:
+    prev = previous_question.strip().rstrip("?.!")
+    fu = follow_up.strip()
+    # Replace prior "top N" if follow-up specifies a new top N / limit N
+    new_top = re.search(r"\b(?:top|limit)\s+(\d+)\b", fu, re.IGNORECASE)
+    if new_top:
+        prev = re.sub(r"\b(?:top|limit)\s+\d+\b", "", prev, flags=re.IGNORECASE).strip()
+        return f"top {new_top.group(1)} {prev}".strip()
+    fu_clean = re.sub(r"^\s*(?:now|also|and|then|instead|just)\s+", "", fu, flags=re.IGNORECASE)
+    fu_clean = re.sub(r"\b(?:that|it|them)\b", "", fu_clean, flags=re.IGNORECASE).strip()
+    return f"{prev} {fu_clean}".strip()
 
 
 def _get_cached_samples(
@@ -105,6 +129,8 @@ def ask_sql_source(
     started_at: float,
     session_id: str | None,
     source_id: str | None = None,
+    previous_question: str | None = None,
+    previous_sql: str | None = None,
 ) -> WorkbenchAskResponse:
     """Shared Q&A runner for uploaded files, connected SQL DBs, and offline BigQuery."""
     settings = get_settings()
@@ -210,8 +236,15 @@ def ask_sql_source(
                     f"Schema:\n{schema_txt}"
                 )
             feedback: str | None = None
+            human_prompt = question
+            if previous_question and previous_sql and _is_follow_up_question(question):
+                human_prompt = (
+                    f"Previous question: {previous_question}\n"
+                    f"Previous query: {previous_sql}\n"
+                    f"Follow-up question: {question}"
+                )
             for attempt in range(settings.max_retries + 1):
-                msgs = [("system", sys_prompt), ("human", question)]
+                msgs = [("system", sys_prompt), ("human", human_prompt)]
                 if feedback:
                     msgs.append(("human", f"Previous SQL rejected:\n{feedback}\nFix it."))
                 sql = _strip_sql_fences(llm.invoke(msgs).text)
@@ -287,8 +320,13 @@ def ask_sql_source(
             )
 
         user_aliases = get_source_aliases(source_id) if source_id else {}
+        effective_question = (
+            _merge_follow_up(previous_question, question)
+            if previous_question and _is_follow_up_question(question)
+            else question
+        )
         parsed = parse_question_to_sql(
-            question,
+            effective_question,
             schema,
             dialect=dialect,
             max_rows=settings.max_rows,

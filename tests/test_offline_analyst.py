@@ -517,3 +517,76 @@ def test_phase2_ambiguity_receipt_confidence_and_aliases(tmp_path, monkeypatch):
     assert client.get("/api/offline/aliases/db_api_test").json()["aliases"] == {"active": "status = 1"}
     bad_res = client.put("/api/offline/aliases/db_api_test", json={"aliases": {"x": "status = 1 OR 1=1"}})
     assert bad_res.status_code == 400
+
+
+def test_multi_turn_follow_up_and_pinned_insights(tmp_path, monkeypatch, isolated_datasets):
+    from src import pinned_insights
+
+    monkeypatch.setattr(pinned_insights, "PINS_PATH", tmp_path / "pinned_insights.json")
+
+    csv_bytes = (
+        b"name,brand,category,price\n"
+        b"Shirt,Acme,Clothing,40\n"
+        b"Shoe,Nike,Footwear,120\n"
+        b"Hat,Acme,Clothing,25\n"
+        b"Jacket,North,Clothing,200\n"
+    )
+    up = client.post("/api/datasets/upload", files={"file": ("pin_test.csv", csv_bytes, "text/csv")})
+    assert up.status_code == 200
+    ds_id = up.json()["dataset"]["dataset_id"]
+
+    try:
+        # 1. Initial offline query
+        r1 = client.post("/api/ask", json={
+            "question": "total price by brand",
+            "ai_mode": "offline",
+            "source_type": "dataset",
+            "source_id": ds_id,
+        }).json()
+        assert r1["guardrails"]["passed"] is True
+        assert len(r1["rows"]) == 3
+
+        # 2. Multi-turn offline follow-up: "now top 2"
+        r2 = client.post("/api/ask", json={
+            "question": "now top 2",
+            "previous_question": "total price by brand",
+            "previous_sql": r1["sql"],
+            "ai_mode": "offline",
+            "source_type": "dataset",
+            "source_id": ds_id,
+        }).json()
+        assert r2["guardrails"]["passed"] is True
+        assert len(r2["rows"]) == 2
+
+        # 3. Pin insight, list, re-run live, reject non-SELECT, and delete
+        pin_res = client.post("/api/pins", json={
+            "title": "Price by brand",
+            "question": "total price by brand",
+            "sql": r1["sql"],
+            "source_type": "dataset",
+            "source_id": ds_id,
+            "source_name": "pin_test.csv",
+        })
+        assert pin_res.status_code == 200
+        pin_id = pin_res.json()["pin"]["pin_id"]
+
+        listed = client.get(f"/api/pins?source_id={ds_id}").json()["pins"]
+        assert len(listed) == 1 and listed[0]["pin_id"] == pin_id
+
+        rerun = client.post(f"/api/pins/{pin_id}/run")
+        assert rerun.status_code == 200
+        assert rerun.json()["row_count"] == 3
+
+        bad_pin = client.post("/api/pins", json={
+            "title": "Bad",
+            "sql": "DROP TABLE pin_test",
+            "source_type": "dataset",
+            "source_id": ds_id,
+        })
+        assert bad_pin.status_code == 400
+
+        del_res = client.delete(f"/api/pins/{pin_id}")
+        assert del_res.status_code == 200
+        assert client.get(f"/api/pins?source_id={ds_id}").json()["pins"] == []
+    finally:
+        client.delete(f"/api/datasets/{ds_id}")

@@ -14,6 +14,9 @@ import {
   Clock,
   Columns3,
   RotateCcw,
+  BookmarkPlus,
+  RefreshCw,
+  Trash2,
 } from "lucide-react";
 import {
   BarChart,
@@ -48,6 +51,10 @@ export default function AskInsightsView({
   const [history, setHistory] = useState([]);
   const [showSql, setShowSql] = useState(false);
   const [showColumns, setShowColumns] = useState(false);
+  const [pins, setPins] = useState([]);
+  const [pinResults, setPinResults] = useState({});
+  const [pinBusy, setPinBusy] = useState({});
+  const [followUpCtx, setFollowUpCtx] = useState(null);
 
   // Automated Insights (zero LLM)
   const [insights, setInsights] = useState(null);
@@ -160,8 +167,13 @@ export default function AskInsightsView({
         bridge_source_id: activeSource.bridge ? bridgeSourceId || null : null,
         source_type: activeSource.source_type,
         source_id: activeSource.source_id,
+        previous_question: followUpCtx?.question || null,
+        previous_sql: followUpCtx?.sql || null,
       });
       setResult(res);
+      if (res.sql && res.guardrails?.passed) {
+        setFollowUpCtx({ question: q, sql: res.sql });
+      }
       setHistory((prev) => [
         { id: Date.now(), question: q, result: res },
         ...prev.slice(0, 9),
@@ -174,6 +186,71 @@ export default function AskInsightsView({
       toast.error(err.message);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const refreshPins = async () => {
+    try {
+      const res = await api.getPins(activeSource?.source_id || "");
+      setPins(res.pins || []);
+    } catch {
+      setPins([]);
+    }
+  };
+
+  useEffect(() => {
+    setFollowUpCtx(null);
+    if (activeSource?.source_type === "dataset" || activeSource?.source_type === "database") {
+      refreshPins();
+    } else {
+      setPins([]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSource?.source_id, activeSource?.source_type]);
+
+  const handlePinCurrent = async () => {
+    if (!result?.sql || !activeSource?.source_id) return;
+    try {
+      await api.createPin({
+        title: result.question,
+        question: result.question,
+        sql: result.sql,
+        source_type: activeSource.source_type,
+        source_id: activeSource.source_id,
+        source_name: activeSource.label,
+        dialect: activeSource.dialect || "sqlite",
+      });
+      toast.success("Pinned to dashboard");
+      await refreshPins();
+    } catch (err) {
+      toast.error(err.message);
+    }
+  };
+
+  const handleRunPin = async (pinId) => {
+    setPinBusy((prev) => ({ ...prev, [pinId]: true }));
+    try {
+      const res = await api.runPin(pinId);
+      setPinResults((prev) => ({ ...prev, [pinId]: res }));
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setPinBusy((prev) => ({ ...prev, [pinId]: false }));
+    }
+  };
+
+  const handleDeletePin = async (pinId) => {
+    try {
+      await api.deletePin(pinId);
+      setPins((prev) => prev.filter((p) => p.pin_id !== pinId));
+      setPinResults((prev) => {
+        const next = { ...prev };
+        delete next[pinId];
+        return next;
+      });
+      toast.success("Removed pinned insight");
+    } catch (err) {
+      toast.error(err.message);
     }
   };
 
@@ -479,6 +556,21 @@ export default function AskInsightsView({
               </div>
             )}
 
+            {followUpCtx && (
+              <div className="flex items-center justify-between gap-2 px-2.5 py-1 bg-cobaltWash/60 border border-cobalt/25 rounded-sm font-mono text-[11px] text-cobalt">
+                <span className="truncate">
+                  Follow-up context: &ldquo;{followUpCtx.question}&rdquo; (try &ldquo;only females&rdquo;, &ldquo;top 3&rdquo;, &ldquo;sort asc&rdquo;)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setFollowUpCtx(null)}
+                  className="shrink-0 underline hover:text-ink"
+                >
+                  Reset
+                </button>
+              </div>
+            )}
+
             <div className="flex flex-col sm:flex-row gap-3">
               <textarea
                 rows={2}
@@ -658,14 +750,27 @@ export default function AskInsightsView({
               </div>
 
               {result.sql && (
-                <button
-                  type="button"
-                  onClick={() => setShowSql((v) => !v)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 font-mono text-[11px] border border-rule rounded-sm bg-paper hover:bg-parchment text-ink"
-                >
-                  {showSql ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-                  {showSql ? "Hide Query" : "Inspect Query"}
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {(activeSource.source_type === "dataset" || activeSource.source_type === "database") && result.guardrails?.passed && (
+                    <button
+                      type="button"
+                      onClick={handlePinCurrent}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 font-mono text-[11px] border border-rule rounded-sm bg-paper hover:bg-parchment text-ink"
+                      title="Pin this insight to your dashboard"
+                    >
+                      <BookmarkPlus className="w-3 h-3" />
+                      Pin
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowSql((v) => !v)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 font-mono text-[11px] border border-rule rounded-sm bg-paper hover:bg-parchment text-ink"
+                  >
+                    {showSql ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                    {showSql ? "Hide Query" : "Inspect Query"}
+                  </button>
+                </div>
               )}
             </div>
             {result.stages?.find((s) => s.id === "sqlgen" && s.status === "fallback")?.detail && (
@@ -707,6 +812,73 @@ export default function AskInsightsView({
 
           {result.rows && <ResultVisualizer rows={result.rows} />}
         </motion.div>
+      )}
+
+      {/* Saved / Pinned Insights Dashboard */}
+      {pins.length > 0 && (
+        <div className="border border-rule bg-sheet rounded-sm overflow-hidden">
+          <div className="px-4 py-2.5 bg-parchment/60 border-b border-rule flex items-center justify-between gap-2">
+            <span className="font-mono text-[11px] uppercase font-semibold text-ink">
+              Pinned Insights Dashboard ({pins.length})
+            </span>
+            <button
+              type="button"
+              onClick={() => pins.forEach((p) => handleRunPin(p.pin_id))}
+              className="inline-flex items-center gap-1 px-2.5 py-1 font-mono text-[11px] border border-rule rounded-sm bg-paper hover:bg-ink hover:text-white"
+            >
+              <RefreshCw className="w-3 h-3" /> Refresh All
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-4">
+            {pins.map((pin) => {
+              const pr = pinResults[pin.pin_id];
+              const busy = Boolean(pinBusy[pin.pin_id]);
+              return (
+                <div key={pin.pin_id} className="border border-rule bg-paper rounded-sm p-3.5 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-medium text-ink truncate">{pin.title}</div>
+                      <div className="font-mono text-[10.5px] text-mutedInk truncate">{pin.sql}</div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleRunPin(pin.pin_id)}
+                        disabled={busy}
+                        className="p-1 text-slateInk hover:text-ink"
+                        title="Refresh live"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${busy ? "animate-spin" : ""}`} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeletePin(pin.pin_id)}
+                        className="p-1 text-mutedInk hover:text-vermilion"
+                        title="Unpin"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  {pr ? (
+                    <div className="text-[12.5px] text-ink bg-sheet border border-rule rounded-sm px-2.5 py-2 font-mono">
+                      {pr.explanation}
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleRunPin(pin.pin_id)}
+                      disabled={busy}
+                      className="text-[11px] font-mono text-cobalt hover:underline"
+                    >
+                      {busy ? "Refreshing..." : "Click Refresh to run live"}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
       )}
 
       {/* Session Analysis History */}

@@ -18,9 +18,10 @@ DataPilot turns plain-English questions into verified, **read-only** queries, au
   - Built-in read-only MCP bridge (`mcp_server/data_mcp.py`) exposing `list_data_sources`, `describe_source_schema`, `execute_read_only_sql`, and `get_table_insights`.
   - Governed semantic MCP server (`mcp_server/server.py`) exposing `semantic://metrics_glossary` and `query_semantic_metric`.
 - **100% Offline Mode (No LLM Required):**
-  - Deterministic NL-to-SQL and MongoDB pipeline compiler (`src/offline_analyst.py`) supporting even/odd columns & rows, schema info, missing/null checks, duplicates, distinct values, percentage shares, multi-metric & `HAVING` aggregations, date grouping, negations, value-aware filter linking, and key-based multi-table joins.
-  - Local semantic matcher (`src/offline_semantic.py`) powered by `fastembed` (`BAAI/bge-small-en-v1.5` ONNX on CPU) with an instant pure-NumPy TF-IDF + character 3-gram + synonym & `rapidfuzz` fallback.
-  - Confidence scoring, unmatched-token warnings, and honest refusal (`kind: "unsupported"`) instead of guessing.
+  - Deterministic NL-to-SQL and MongoDB pipeline compiler (`src/offline_analyst.py`) supporting schema metadata (`columns`, `tables`, distinct `data types`), even/odd columns & rows, missing/null checks, duplicates, distinct values, percentage shares, multi-metric & `HAVING` aggregations, date/year grouping, text patterns (`starts with`, `ends with`, `contains`), `IN (...)`, negations, value-comparison auto-grouping (e.g., `"how many males and females"`), and key-based multi-table joins.
+  - TTL-cached categorical value sampling across SQL dialects (skipping PII/secret columns like `password`, `email`, `token`).
+  - Local semantic matcher (`src/offline_semantic.py`) powered by `fastembed` (`BAAI/bge-small-en-v1.5` ONNX on CPU) for intent, column, and value matching with strict margin guards, plus an instant pure-NumPy TF-IDF + character 3-gram + synonym & `rapidfuzz` fallback.
+  - Per-source user-approved domain aliases (`src/offline_aliases.py` + `GET/PUT /api/offline/aliases/{source_id}`), ambiguity clarifications (`kind: "clarification"`), calibrated confidence scoring, **`Parsed as:`** interpretation receipts, and honest refusal (`kind: "unsupported"`) instead of guessing.
   - Push-down **Auto Insights** computing row counts, numeric stats (`MIN`/`AVG`/`MAX`/`SUM`), and top-K breakdowns inside the database engine.
 - **Multi-Provider LLM Failover:** Configure keys for **Gemini**, **Groq**, **NVIDIA NIM**, **OpenRouter**, and **Mistral**. On `429` rate limits, `402` exhausted credits, auth errors, timeouts, or `5xx` outages, providers enter temporary cooldown and requests fail over automatically in `LLM_PROVIDER_ORDER`—falling back to the offline engine when all LLM providers are exhausted in `Auto` mode.
 - **Read-Only Safety & Semantic Execution Gateway:**
@@ -30,8 +31,9 @@ DataPilot turns plain-English questions into verified, **read-only** queries, au
   - Certified metric layer (`semantic_model.yaml`) with compile-time AST row-level security (`AMER` / `EMEA` / `APAC`), SQLite WAL semantic caching, synthetic note RAG (`data/synthetic_notes.jsonl`), and `AuditEnvelope` proof receipts.
 - **Interactive React Frontend (`frontend/`):**
   - Editorial ledger aesthetic with `Ctrl+K` / `⌘K` Command Palette (`cmdk`), `@tanstack/react-table` data grid (search, sort, pagination, Record Inspector modal, CSV & Markdown export), Recharts visualizations (Bar, Ranking, Trend), `framer-motion` transitions, `sonner` toasts, and an in-app **Project Guide**.
-- **Workspace Access & Encrypted Registry:**
-  - Bearer-token API protection (`DATAPILOT_OWNER_KEY` / optional restricted `DATAPILOT_ANALYST_KEY` + `DATAPILOT_ANALYST_REGION`), optional Fernet encryption for saved database credentials (`DATAPILOT_REGISTRY_KEY`), and file-locked atomic registry updates.
+- **Encrypted Connection Registry & Opt-In Source Policies:**
+  - Fernet encryption for saved database credentials (`DATAPILOT_REGISTRY_KEY`) and file-locked atomic registry updates.
+  - Optional per-source LLM allowlist (`DATAPILOT_SOURCE_PROVIDERS`) — unlisted sources use `LLM_PROVIDER_ORDER` by default; map a source to `[]` to enforce strict offline-only mode.
 
 ---
 
@@ -86,6 +88,7 @@ DataPilot/
 │   ├── local_datasets.py       # CSV/TSV/XLSX/JSON/SQL/SQLite ingestion & read-only guardrails
 │   ├── llm_fallback.py         # Multi-provider LLM failover & cooldown manager
 │   ├── mcp_client_manager.py   # External stdio/HTTP/SSE MCP client manager
+│   ├── offline_aliases.py      # Validated per-source domain alias dictionary (zero LLM)
 │   ├── offline_analyst.py      # Deterministic NL-to-SQL, MongoDB pipelines & push-down insights
 │   ├── offline_semantic.py     # fastembed ONNX + NumPy TF-IDF + rapidfuzz matcher
 │   ├── registry.py             # File-locked atomic JSON registry writes
@@ -159,17 +162,16 @@ Copy-Item .env.example .env
 cp .env.example .env
 ```
 
-Generate a required workspace owner key for HTTP API access:
+Generate a Fernet key if you plan to save external database connections (MySQL, PostgreSQL, SQL Server, MongoDB, etc.):
 ```bash
-python -c "import secrets; print(secrets.token_urlsafe(32))"
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
 Key settings in `.env`:
 | Variable | Purpose |
 |---|---|
-| `DATAPILOT_OWNER_KEY` | **Required for HTTP API.** Private bearer key for the workspace. |
-| `DATAPILOT_ANALYST_KEY` / `DATAPILOT_ANALYST_REGION` | Optional restricted analyst identity (must differ from owner key). |
-| `DATAPILOT_REGISTRY_KEY` | Optional Fernet key to encrypt saved DB credentials on disk. |
+| `DATAPILOT_REGISTRY_KEY` | **Required to save external DB credentials.** Fernet key encrypting passwords on disk. |
+| `DATAPILOT_SOURCE_PROVIDERS` | Optional opt-in JSON map restricting LLM providers per source ID (e.g. `{"db_123": []}` for offline-only). |
 | `DATAPILOT_MCP_URLS` | Approved HTTP/S MCP endpoints (JSON array). |
 | `LLM_PROVIDER_ORDER` | Priority order, e.g. `gemini,groq,nvidia,openrouter,mistral`. |
 | `GOOGLE_API_KEY` / `LLM_MODEL` | Gemini API key & model (`gemini-3.1-flash-lite`). |
@@ -243,6 +245,9 @@ python -m mcp_server.server
 
 # Deterministic offline NL-to-SQL benchmark (25 cases, zero LLM calls)
 .\.venv\Scripts\python.exe -m evals.run_offline_evals
+
+# Expanded multi-schema execution-accuracy suite (116 cases: SQL, MySQL, MongoDB, refusals, clarifications)
+.\.venv\Scripts\python.exe -m evals.run_offline_suite
 ```
 
 ---

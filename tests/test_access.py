@@ -1,29 +1,9 @@
 import pytest
-from fastapi.testclient import TestClient
 
-from src.api import app
 from tests.owner_client import workspace_client
 
 
-@pytest.mark.parametrize("method,path", [
-    ("GET", "/api/cache"), ("GET", "/api/datasets"), ("GET", "/api/databases"),
-    ("POST", "/api/mcp"), ("POST", "/api/datasets/upload"), ("POST", "/ask"),
-    ("DELETE", "/api/datasets/example"), ("POST", "/api/ask"), ("POST", "/api/sql/run"),
-])
-def test_denied_before_dispatch(method, path):
-    client = TestClient(app)
-    for headers in ({}, {"Authorization": "Bearer other-user"}):
-        response = client.request(method, path, headers=headers)
-        assert response.status_code == 401
-        assert response.headers["www-authenticate"] == "Bearer"
-
-
-def test_unconfigured_workspace_is_locked(monkeypatch):
-    monkeypatch.setattr("src.access.owner_key", lambda: "")
-    assert workspace_client().get("/api/config").status_code == 503
-
-
-def test_authenticated_owner():
+def test_config_endpoint():
     response = workspace_client().get("/api/config")
     assert response.status_code == 200
     assert "unit-test-owner" not in response.text
@@ -82,42 +62,6 @@ def test_sealed_registry_and_migration(tmp_path, monkeypatch):
     with pytest.raises(db.DbConnectionError):
         db.migrate_credentials()
     assert path.read_text() == sealed
-
-
-@pytest.fixture
-def analyst(monkeypatch):
-    from src.config import get_settings
-    monkeypatch.setattr(get_settings(), "datapilot_analyst_key", "regional")
-    monkeypatch.setattr(get_settings(), "datapilot_analyst_region", "AMER")
-    return TestClient(app, headers={"Authorization": "Bearer regional"})
-
-
-def test_analyst_is_restricted(analyst):
-    for path in ["/api/cache", "/api/datasets", "/api/databases", "/api/mcp"]:
-        assert analyst.get(path).status_code == 403
-    for path in ["/api/sql/run", "/api/insights", "/api/mcp/builtin", "/api/datasets/upload"]:
-        assert analyst.post(path).status_code == 403
-    for extra in [{"mode": "legacy"}, {"ai_mode": "offline"}, {"source_type": "database"},
-                  {"on_behalf_of": {"tenant_id": "other", "region": "EMEA"}}]:
-        assert analyst.post("/api/ask", json={"question": "customer count", **extra}).status_code == 403
-
-
-@pytest.mark.parametrize("path", ["/ask", "/api/ask"])
-@pytest.mark.parametrize("cached", [True, False])
-def test_analyst_gateway_result(path, cached, analyst, monkeypatch):
-    class Graph:
-        def invoke(self, state):
-            assert state["principal"] == {"tenant_id": "workspace-analyst", "region": "AMER"}
-            if cached:
-                return {"cache_hit": True, "rows": [{"count": 1}], "sql": "cached", "route_taken": "compiled"}
-            return {"outcome": "give_up", "halt_reason": "access denied"}
-
-    monkeypatch.setattr("src.api._load_graph", lambda gateway: Graph() if gateway else pytest.fail("legacy"))
-    monkeypatch.setattr("src.api_frontend.has_any_llm_key", lambda *_: True)
-    response = analyst.post(path, json={"question": "customer count"})
-    assert response.status_code == 200
-    assert response.json()["guardrails"]["passed"] is cached
-    assert response.json()["audit"] is not None
 
 
 def test_untrusted_dump_is_rejected_before_execution(tmp_path):

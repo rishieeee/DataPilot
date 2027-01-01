@@ -237,6 +237,8 @@ class WorkbenchAskRequest(BaseModel):
     session_id: str | None = Field(default=None, max_length=120)
     top_k: int = Field(default=5, ge=1, le=20)
     dataset_id: str | None = Field(default=None, max_length=80)
+    previous_question: str | None = Field(default=None, max_length=1000)
+    previous_sql: str | None = Field(default=None, max_length=10000)
 
 
 class SandboxCheckRequest(BaseModel):
@@ -494,6 +496,8 @@ def workbench_ask(req: WorkbenchAskRequest, request: Request) -> WorkbenchAskRes
             started_at=started_at,
             session_id=req.session_id,
             source_id=src_id,
+            previous_question=req.previous_question,
+            previous_sql=req.previous_sql,
         )
 
     if src_type == "database" and src_id:
@@ -513,6 +517,8 @@ def workbench_ask(req: WorkbenchAskRequest, request: Request) -> WorkbenchAskRes
             started_at=started_at,
             session_id=req.session_id,
             source_id=src_id,
+            previous_question=req.previous_question,
+            previous_sql=req.previous_sql,
         )
 
     if src_type == "mcp" and src_id:
@@ -569,6 +575,8 @@ def workbench_ask(req: WorkbenchAskRequest, request: Request) -> WorkbenchAskRes
                 started_at=started_at,
                 session_id=req.session_id,
                 source_id=picked["source_id"],
+                previous_question=req.previous_question,
+                previous_sql=req.previous_sql,
             )
 
         # External services cannot guarantee the requested model or local execution.
@@ -1522,6 +1530,101 @@ def api_put_offline_aliases(source_id: str, req: OfflineAliasesRequest) -> dict[
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"source_id": source_id, "aliases": saved}
+
+
+# ---------------------------------------------------------------------------
+# 11. Saved / Pinned Insights Dashboard
+# ---------------------------------------------------------------------------
+
+
+class CreatePinRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, max_length=120)
+    question: str = Field(default="", max_length=1000)
+    sql: str = Field(min_length=1, max_length=15000)
+    source_type: Literal["dataset", "database"]
+    source_id: str = Field(min_length=1, max_length=120)
+    source_name: str = Field(default="", max_length=120)
+    dialect: str = Field(default="sqlite", max_length=40)
+
+
+@router.get("/pins")
+def api_list_pins(source_id: str | None = Query(default=None)) -> dict[str, Any]:
+    from src.pinned_insights import list_pins
+
+    return {"pins": list_pins(source_id=source_id)}
+
+
+@router.post("/pins")
+def api_create_pin(req: CreatePinRequest) -> dict[str, Any]:
+    from src.pinned_insights import create_pin
+
+    settings = get_settings()
+    if req.source_type == "dataset":
+        if not get_dataset(req.source_id):
+            raise HTTPException(status_code=404, detail="Dataset not found.")
+        schema = get_dataset_schema_context(req.source_id)
+        report = check_local_sql(req.sql, schema, max_rows=settings.max_rows)
+        dialect = "sqlite"
+    else:
+        conn = get_connection(req.source_id)
+        if not conn:
+            raise HTTPException(status_code=404, detail="Database connection not found.")
+        schema, dialect = connection_schema_context(req.source_id)
+        report = check_db_sql(req.sql, schema, dialect=dialect, max_rows=settings.max_rows)
+    if not report.passed:
+        raise HTTPException(status_code=400, detail="; ".join(report.violations))
+    try:
+        pin = create_pin({**req.model_dump(), "dialect": dialect})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"pin": pin}
+
+
+@router.post("/pins/{pin_id}/run")
+def api_run_pin(pin_id: str) -> dict[str, Any]:
+    from src.pinned_insights import get_pin
+
+    pin = get_pin(pin_id)
+    if not pin:
+        raise HTTPException(status_code=404, detail="Pinned insight not found.")
+    settings = get_settings()
+    if pin["source_type"] == "dataset":
+        if not get_dataset(pin["source_id"]):
+            raise HTTPException(status_code=404, detail="Dataset no longer exists.")
+        schema = get_dataset_schema_context(pin["source_id"])
+        report = check_local_sql(pin["sql"], schema, max_rows=settings.max_rows)
+        if not report.passed:
+            raise HTTPException(status_code=400, detail="; ".join(report.violations))
+        rows = execute_local_sql(pin["source_id"], pin["sql"], max_rows=settings.max_rows)
+    else:
+        if not get_connection(pin["source_id"]):
+            raise HTTPException(status_code=404, detail="Database connection no longer exists.")
+        schema, dialect = connection_schema_context(pin["source_id"])
+        report = check_db_sql(pin["sql"], schema, dialect=dialect, max_rows=settings.max_rows)
+        if not report.passed:
+            raise HTTPException(status_code=400, detail="; ".join(report.violations))
+        try:
+            rows = execute_db_sql(pin["source_id"], pin["sql"], max_rows=settings.max_rows)
+        except DbConnectionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "pin_id": pin_id,
+        "rows": rows,
+        "row_count": len(rows),
+        "explanation": explain_rows_offline(pin.get("question") or pin["title"], rows, pin["sql"]),
+        "refreshed_at": time.time(),
+    }
+
+
+@router.delete("/pins/{pin_id}")
+def api_delete_pin(pin_id: str) -> dict[str, Any]:
+    from src.pinned_insights import delete_pin
+
+    if not delete_pin(pin_id):
+        raise HTTPException(status_code=404, detail="Pinned insight not found.")
+    return {"deleted": True, "pin_id": pin_id}
 
 
 # ---------------------------------------------------------------------------

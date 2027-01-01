@@ -74,6 +74,23 @@ class DbConnectionError(Exception):
     """Raised when connecting, introspecting, or querying an external DB fails."""
 
 
+def _sanitize_db_error(prefix: str, exc: Exception) -> str:
+    """Return a helpful error code/hint without ever leaking passwords or URIs."""
+    raw = str(getattr(exc, "orig", exc) or "")
+    lower = raw.lower()
+    if "1045" in raw or "access denied" in lower or "password authentication failed" in lower or "authentication failed" in lower:
+        return f"{prefix} (Authentication failed — check username and password)."
+    if "1049" in raw or "unknown database" in lower or ("database" in lower and "does not exist" in lower):
+        return f"{prefix} (Unknown database — check the exact Database Name)."
+    if "2003" in raw or "connection refused" in lower or "can't connect to mysql" in lower or "timed out" in lower or "server selection timeout" in lower:
+        return f"{prefix} (Cannot reach server — check Host, Port, and that the DB service is running)."
+    if "2005" in raw or "unknown host" in lower or "name or service not known" in lower or "getaddrinfo failed" in lower:
+        return f"{prefix} (Unknown host — check the Host address)."
+    if "no module named" in lower:
+        return f"{prefix} (Required Python database driver is not installed)."
+    return f"{prefix} ({type(exc).__name__})."
+
+
 def _cipher() -> Fernet:
     try:
         return Fernet(get_settings().datapilot_registry_key.strip().encode())
@@ -220,7 +237,7 @@ def _introspect_mongodb(cfg: dict[str, Any], max_collections: int = 150) -> list
             })
         return tables_out
     except Exception as exc:  # noqa: BLE001
-        raise DbConnectionError("MongoDB connection/introspection failed.") from exc
+        raise DbConnectionError(_sanitize_db_error("MongoDB connection/introspection failed", exc)) from exc
     finally:
         client.close()
 
@@ -452,7 +469,7 @@ def _introspect_duckdb(cfg: dict[str, Any], max_tables: int = 150) -> list[dict[
             })
         return tables_out
     except Exception as exc:  # noqa: BLE001
-        raise DbConnectionError("DuckDB connection/introspection failed.") from exc
+        raise DbConnectionError(_sanitize_db_error("DuckDB connection/introspection failed", exc)) from exc
     finally:
         conn.close()
 
@@ -505,7 +522,7 @@ def introspect_connection(cfg: dict[str, Any], max_tables: int = 150) -> list[di
             })
         return tables_out
     except Exception as exc:  # noqa: BLE001
-        raise DbConnectionError("Database connection/introspection failed.") from exc
+        raise DbConnectionError(_sanitize_db_error("Database connection/introspection failed", exc)) from exc
     finally:
         engine.dispose()
 
